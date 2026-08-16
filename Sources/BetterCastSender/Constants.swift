@@ -1,5 +1,19 @@
 import Foundation
 
+enum ColorDepth: Int, CaseIterable, Identifiable {
+    case eightBit = 8
+    case tenBit = 10
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .eightBit: return "8-bit 4:2:0"
+        case .tenBit: return "10-bit 4:2:0"
+        }
+    }
+}
+
 /// Shared constants for the BetterCast sender app.
 /// Centralizes magic numbers, ports, paths, and dimensions that were previously
 /// duplicated across multiple files.

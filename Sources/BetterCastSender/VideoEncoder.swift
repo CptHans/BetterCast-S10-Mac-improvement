@@ -12,6 +12,7 @@ class VideoEncoder {
     private var compressionSession: VTCompressionSession?
     private var frameCount = 0
     private let bitrate: Int
+    private let colorDepth: ColorDepth
 
     // Cache for headers so we can re-send them if needed
     private var cachedVPS: Data?
@@ -25,14 +26,16 @@ class VideoEncoder {
     private var expectedFPS: Int
     private var callbackErrorCount = 0
 
-    init(connectionId: UUID, width: Int, height: Int, bitrate: Int = 20_000_000, expectedFPS: Int = 120, keyframeIntervalSeconds: Double = 10.0, rateLimitWindow: Double = 1.0) {
+    init(connectionId: UUID, width: Int, height: Int, bitrate: Int = 20_000_000, expectedFPS: Int = 120, keyframeIntervalSeconds: Double = 10.0, rateLimitWindow: Double = 1.0, colorDepth: ColorDepth = .tenBit) {
         self.connectionId = connectionId
         self.bitrate = bitrate
+        self.colorDepth = colorDepth
         self.expectedFPS = expectedFPS
         self.keyframeThrottleInterval = max(0.3, keyframeIntervalSeconds / 3.0) // Allow forced keyframes at 1/3 the interval
         
         let encoderSpecification = [
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: kCFBooleanTrue as Any
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: kCFBooleanTrue as Any,
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: kCFBooleanTrue as Any
         ] as CFDictionary
 
         let status = VTCompressionSessionCreate(
@@ -61,7 +64,17 @@ class VideoEncoder {
         
         // Configuration for Low-Latency Real-Time Encoding
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        let profileLevel = colorDepth == .eightBit ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_HEVC_Main10_AutoLevel
+        let profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profileLevel)
+        if profileStatus != noErr {
+            LogManager.shared.log("VideoEncoder: Failed to set HEVC profile \(colorDepth.label): \(profileStatus)")
+        }
+        let outputBitDepthStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_OutputBitDepth, value: colorDepth.rawValue as CFNumber)
+        if outputBitDepthStatus == kVTPropertyNotSupportedErr {
+            LogManager.shared.log("VideoEncoder: OutputBitDepth is not separately supported; the HEVC \(colorDepth == .eightBit ? "Main" : "Main10") profile controls bit depth")
+        } else if outputBitDepthStatus != noErr {
+            LogManager.shared.log("VideoEncoder: Failed to set output bit depth \(colorDepth.rawValue): \(outputBitDepthStatus)")
+        }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ReferenceBufferCount, value: 1 as CFNumber)
         
         let bitrateCF = bitrate as CFNumber
@@ -80,8 +93,37 @@ class VideoEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse) // Crucial for Real-Time
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: expectedFPS as CFNumber)
 
-        VTCompressionSessionPrepareToEncodeFrames(session)
-        LogManager.shared.log("VideoEncoder: Initialized (\(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s)")
+        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+        if prepareStatus != noErr {
+            LogManager.shared.log("VideoEncoder: Failed to prepare session: \(prepareStatus)")
+        }
+
+        var hardwareValue: CFTypeRef?
+        let hardwareStatus = withUnsafeMutablePointer(to: &hardwareValue) { valuePointer in
+            VTSessionCopyProperty(
+                session,
+                key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                allocator: nil,
+                valueOut: UnsafeMutableRawPointer(valuePointer)
+            )
+        }
+        let profileName = colorDepth == .eightBit ? "HEVC Main" : "HEVC Main10"
+        if hardwareStatus == noErr, let hardwareValue {
+            let usingHardware = (hardwareValue as? NSNumber)?.boolValue ?? false
+            LogManager.shared.log("VideoEncoder: Initialized (\(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s, profile: \(profileName), depth: \(colorDepth.rawValue)-bit, hardware: \(usingHardware))")
+        } else {
+            var encoderIDValue: CFTypeRef?
+            let encoderIDStatus = withUnsafeMutablePointer(to: &encoderIDValue) { valuePointer in
+                VTSessionCopyProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_EncoderID,
+                    allocator: nil,
+                    valueOut: UnsafeMutableRawPointer(valuePointer)
+                )
+            }
+            let encoderID = encoderIDStatus == noErr ? (encoderIDValue as? String ?? "unknown") : "unavailable (status: \(encoderIDStatus))"
+            LogManager.shared.log("VideoEncoder: Initialized (\(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s, profile: \(profileName), depth: \(colorDepth.rawValue)-bit, encoder: \(encoderID), hardware status unavailable: \(hardwareStatus))")
+        }
     }
     
     func forceKeyframe() {
@@ -252,7 +294,8 @@ class VideoEncoder {
             cachedVPS = headers[0]
             cachedSPS = headers[1]
             cachedPPS = headers[2]
-            LogManager.shared.log("VideoEncoder: Cached new VPS/SPS/PPS headers")
+            let profileIDC = headers[1].count > 3 ? Int(headers[1][3] & 0x1F) : -1
+            LogManager.shared.log("VideoEncoder: Cached new VPS/SPS/PPS headers (HEVC profile_idc=\(profileIDC))")
         }
     }
 }

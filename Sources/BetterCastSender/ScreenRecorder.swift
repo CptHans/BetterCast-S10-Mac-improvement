@@ -12,17 +12,19 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var width: Int
     private var height: Int
     private var captureFPS: Int32
+    private let colorDepth: ColorDepth
     var onCaptureFPSUpdate: ((Double) -> Void)?
     private let captureMetricsLock = NSLock()
     private var captureMetricStartTimeNs: UInt64?
     private var captureMetricFrameCount = 0
 
-    init(videoEncoder: VideoEncoder, targetDisplayID: CGDirectDisplayID? = nil, width: Int = 1920, height: Int = 1080, captureFPS: Int32 = 120) {
+    init(videoEncoder: VideoEncoder, targetDisplayID: CGDirectDisplayID? = nil, width: Int = 1920, height: Int = 1080, captureFPS: Int32 = 120, colorDepth: ColorDepth = .tenBit) {
         self.videoEncoder = videoEncoder
         self.targetDisplayID = targetDisplayID
         self.width = width
         self.height = height
         self.captureFPS = captureFPS
+        self.colorDepth = colorDepth
         super.init()
     }
     
@@ -72,6 +74,9 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             config.minimumFrameInterval = CMTime(value: 1, timescale: captureFPS)
             config.queueDepth = 2
             config.capturesAudio = captureAudio
+            config.pixelFormat = colorDepth == .eightBit ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_ARGB2101010LEPacked
+            let captureFormat = colorDepth == .eightBit ? "32BGRA" : "ARGB2101010LEPacked (l10r)"
+            LogManager.shared.log("ScreenRecorder: Capture format: \(captureFormat), \(colorDepth.label)")
 
             let stream = SCStream(filter: filter, configuration: config, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))

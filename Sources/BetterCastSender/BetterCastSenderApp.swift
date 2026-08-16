@@ -1120,6 +1120,15 @@ struct DetailPanelView: View {
                 }
 
                 HStack {
+                    Picker("Bit Depth", selection: $client.selectedBitDepth) {
+                        ForEach(ColorDepth.allCases) { depth in
+                            Text(depth.label).tag(depth)
+                        }
+                    }
+                    InfoTip(text: "10-bit reduces gradient banding and requires HEVC Main10 receiver support.")
+                }
+
+                HStack {
                     Toggle("Retina (HiDPI)", isOn: $client.isRetina)
                         .disabled(!client.useVirtualDisplay)
                     InfoTip(text: "Doubles pixel density. Sharper text but uses more bandwidth.")
@@ -1901,6 +1910,15 @@ struct DeviceDetailView: View {
                 }
 
                 HStack {
+                    Picker("Bit Depth", selection: $client.selectedBitDepth) {
+                        ForEach(ColorDepth.allCases) { depth in
+                            Text(depth.label).tag(depth)
+                        }
+                    }
+                    InfoTip(text: "10-bit reduces gradient banding and requires HEVC Main10 receiver support.")
+                }
+
+                HStack {
                     Toggle("Retina (HiDPI)", isOn: $client.isRetina)
                     InfoTip(text: "Doubles pixel density. Sharper text but uses more bandwidth.")
                 }
@@ -2093,6 +2111,15 @@ struct DiscoveredDeviceView: View {
                         Text("120 Hz").tag(120)
                     }
                     InfoTip(text: "Refresh rate for the virtual display and capture pipeline.")
+                }
+
+                HStack {
+                    Picker("Bit Depth", selection: $client.selectedBitDepth) {
+                        ForEach(ColorDepth.allCases) { depth in
+                            Text(depth.label).tag(depth)
+                        }
+                    }
+                    InfoTip(text: "10-bit reduces gradient banding and requires HEVC Main10 receiver support.")
                 }
 
                 HStack {
@@ -2324,6 +2351,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     @Published var selectedResolution: VirtualDisplayManager.Resolution = VirtualDisplayManager.defaultResolutions[6]
     @Published var isRetina: Bool = true
     private static let frameRateKey = "optimized.setting.fps"
+    private static let bitDepthKey = "optimized.setting.bitDepth"
 
     private static func normalizedFrameRate(_ value: Int) -> Int {
         value == 60 || value == 120 ? value : 120
@@ -2337,6 +2365,21 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 return
             }
             UserDefaults.standard.set(normalized, forKey: Self.frameRateKey)
+        }
+    }
+
+    private static func normalizedColorDepth(_ value: Int) -> ColorDepth {
+        ColorDepth(rawValue: value) ?? .tenBit
+    }
+
+    @Published var selectedBitDepth: ColorDepth = .tenBit {
+        didSet {
+            let normalized = Self.normalizedColorDepth(selectedBitDepth.rawValue)
+            guard selectedBitDepth == normalized else {
+                selectedBitDepth = normalized
+                return
+            }
+            UserDefaults.standard.set(normalized.rawValue, forKey: Self.bitDepthKey)
         }
     }
 
@@ -2459,6 +2502,9 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
         let persistedFrameRate = (UserDefaults.standard.object(forKey: Self.frameRateKey) as? NSNumber)?.intValue ?? 120
         selectedFrameRate = Self.normalizedFrameRate(persistedFrameRate)
+        let persistedBitDepth = (UserDefaults.standard.object(forKey: Self.bitDepthKey) as? NSNumber)?.intValue ?? ColorDepth.tenBit.rawValue
+        selectedBitDepth = Self.normalizedColorDepth(persistedBitDepth)
+        UserDefaults.standard.set(selectedBitDepth.rawValue, forKey: Self.bitDepthKey)
         
         // We can't monitor recursively in init easily, but we can start it.
         interfaceMonitor.pathUpdateHandler = { [weak self] path in
@@ -3683,7 +3729,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // P2P: tight 0.1s rate limit window prevents AWDL buffer bloat
         // Infrastructure: loose 1.0s window lets the encoder handle burst scenes naturally
         let rateLimitWindow: Double = isP2P ? 0.1 : 1.0
-        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow)
+        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow, colorDepth: selectedBitDepth)
         encoder.delegate = self
         pipelines[connectionId]?.videoEncoder = encoder
 
@@ -3703,7 +3749,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             targetDisplayID: targetDisplayID,
             width: captureWidth,
             height: captureHeight,
-            captureFPS: Int32(fps)
+            captureFPS: Int32(fps),
+            colorDepth: selectedBitDepth
         )
         recorder.onCaptureFPSUpdate = { [weak self] measuredFPS in
             DispatchQueue.main.async {
