@@ -1112,6 +1112,14 @@ struct DetailPanelView: View {
                 }
 
                 HStack {
+                    Picker("Refresh Rate", selection: $client.selectedFrameRate) {
+                        Text("60 Hz").tag(60)
+                        Text("120 Hz").tag(120)
+                    }
+                    InfoTip(text: "Refresh rate for the virtual display and capture pipeline.")
+                }
+
+                HStack {
                     Toggle("Retina (HiDPI)", isOn: $client.isRetina)
                         .disabled(!client.useVirtualDisplay)
                     InfoTip(text: "Doubles pixel density. Sharper text but uses more bandwidth.")
@@ -1885,6 +1893,14 @@ struct DeviceDetailView: View {
                 }
 
                 HStack {
+                    Picker("Refresh Rate", selection: $client.selectedFrameRate) {
+                        Text("60 Hz").tag(60)
+                        Text("120 Hz").tag(120)
+                    }
+                    InfoTip(text: "Refresh rate for the virtual display and capture pipeline.")
+                }
+
+                HStack {
                     Toggle("Retina (HiDPI)", isOn: $client.isRetina)
                     InfoTip(text: "Doubles pixel density. Sharper text but uses more bandwidth.")
                 }
@@ -1922,6 +1938,18 @@ struct DeviceDetailView: View {
 
                 LabeledContent("Transfer Speed") {
                     Text(client.transferRate)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.green)
+                }
+
+                LabeledContent("Captured FPS") {
+                    Text(client.capturedFPS)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.green)
+                }
+
+                LabeledContent("Encoded FPS") {
+                    Text(client.encodedFPS)
                         .font(.system(.body, design: .monospaced))
                         .foregroundStyle(.green)
                 }
@@ -1987,7 +2015,7 @@ struct DiscoveredDeviceView: View {
                         VStack(alignment: .leading) {
                             Text("ADB (USB)")
                                 .fontWeight(.medium)
-                            Text("60 FPS — best quality, requires USB cable")
+                            Text("Up to \(client.selectedFrameRate) FPS — best quality, requires USB cable")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -2006,7 +2034,7 @@ struct DiscoveredDeviceView: View {
                         VStack(alignment: .leading) {
                             Text("ADB (WiFi)")
                                 .fontWeight(.medium)
-                            Text("60 FPS — wireless ADB tunnel, needs USB first")
+                            Text("Up to \(min(client.selectedFrameRate, 60)) FPS — wireless ADB tunnel, needs USB first")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -2057,6 +2085,14 @@ struct DiscoveredDeviceView: View {
                         }
                     }
                     InfoTip(text: "Resolution of the virtual display. Higher resolutions use more bandwidth.")
+                }
+
+                HStack {
+                    Picker("Refresh Rate", selection: $client.selectedFrameRate) {
+                        Text("60 Hz").tag(60)
+                        Text("120 Hz").tag(120)
+                    }
+                    InfoTip(text: "Refresh rate for the virtual display and capture pipeline.")
                 }
 
                 HStack {
@@ -2279,10 +2315,31 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     @Published var transferRate: String = "0 Mbps"
     private var bytesSentWindow: Int = 0
     private var lastStatsTime: Date = Date()
+    @Published var capturedFPS: String = "0.0 FPS"
+    @Published var encodedFPS: String = "0.0 FPS"
+    private let encodedStatsLock = NSLock()
+    private var encodedFrameCountWindow: Int = 0
     
     // Settings
-    @Published var selectedResolution: VirtualDisplayManager.Resolution = VirtualDisplayManager.defaultResolutions[1]
-    @Published var isRetina: Bool = false
+    @Published var selectedResolution: VirtualDisplayManager.Resolution = VirtualDisplayManager.defaultResolutions[6]
+    @Published var isRetina: Bool = true
+    private static let frameRateKey = "optimized.setting.fps"
+
+    private static func normalizedFrameRate(_ value: Int) -> Int {
+        value == 60 || value == 120 ? value : 120
+    }
+
+    @Published var selectedFrameRate: Int = 120 {
+        didSet {
+            let normalized = Self.normalizedFrameRate(selectedFrameRate)
+            guard selectedFrameRate == normalized else {
+                selectedFrameRate = normalized
+                return
+            }
+            UserDefaults.standard.set(normalized, forKey: Self.frameRateKey)
+        }
+    }
+
     @Published var connectionType: String = "TCP" {
         didSet {
             // Restart browsing if type changes
@@ -2291,7 +2348,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
     }
     
-    @Published var selectedQuality: StreamQuality = .high
+    @Published var selectedQuality: StreamQuality = .ultra
     
     // Manual Interface Toggle — default Auto so Windows/Linux/Android receivers work out of the box
     @Published var interfacePreference: NetworkInterfacePreference = .auto
@@ -2300,7 +2357,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     @Published var autoConnect: Bool = false
 
     // Manual connection
-    @Published var manualHost: String = ""
+    @Published var manualHost: String = "127.0.0.1"
     @Published var manualPort: String = "51820"
 
     var isConnected: Bool { !pipelines.isEmpty }
@@ -2399,6 +2456,9 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     
     init() {
         LogManager.shared.log("Sender: App Starting")
+
+        let persistedFrameRate = (UserDefaults.standard.object(forKey: Self.frameRateKey) as? NSNumber)?.intValue ?? 120
+        selectedFrameRate = Self.normalizedFrameRate(persistedFrameRate)
         
         // We can't monitor recursively in init easily, but we can start it.
         interfaceMonitor.pathUpdateHandler = { [weak self] path in
@@ -3352,6 +3412,12 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             
             let mbps = Double(bytes * 8) / 1_000_000.0
             self.transferRate = String(format: "%.1f Mbps", mbps)
+
+            self.encodedStatsLock.lock()
+            let encodedFrames = self.encodedFrameCountWindow
+            self.encodedFrameCountWindow = 0
+            self.encodedStatsLock.unlock()
+            self.encodedFPS = String(format: "%.1f FPS", Double(encodedFrames))
         }
     }
     
@@ -3524,7 +3590,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 name: "BetterCast Display (\(serviceName))"
             )
 
-            if let displayID = displayManager.createDisplay(resolution: resolution) {
+            if let displayID = displayManager.createDisplay(resolution: resolution, refreshRate: selectedFrameRate) {
                 targetDisplayID = displayID
                 pipelines[connectionId]?.virtualDisplayManager = displayManager
 
@@ -3582,21 +3648,21 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         let bitrate: Int
         let keyframeInterval: Double
         if isP2P {
-            fps = 60  // AWDL can't sustain 120fps at typical bitrates; 60fps = 2x bits per frame
+            fps = min(selectedFrameRate, 60)
             bitrate = selectedQuality.rawValue
             keyframeInterval = 10.0 // P2P is reliable, long interval is fine
         } else if isLoopback {
             let isWiFiADB = pipelines[connectionId]?.isWiFiADB ?? false
             if isWiFiADB {
-                // WiFi ADB — receiver queues all frames (no drops), so 60fps is safe.
+                // WiFi ADB — receiver queues all frames (no drops), capped at 60fps.
                 // Bitrate capped to fit WiFi bandwidth; shorter KF interval for faster recovery.
-                fps = 60
+                fps = min(selectedFrameRate, 60)
                 bitrate = min(selectedQuality.rawValue, 10_000_000) // Cap at 10 Mbps
                 keyframeInterval = 3.0
                 LogManager.shared.log("Sender: WiFi ADB mode — \(fps) FPS / \(bitrate / 1_000_000) Mbps / KF every 3s for \(serviceName)")
             } else {
                 // USB ADB — ~280Mbps, plenty of headroom
-                fps = 60
+                fps = selectedFrameRate
                 bitrate = selectedQuality.rawValue
                 keyframeInterval = 10.0
                 LogManager.shared.log("Sender: USB ADB mode — \(fps) FPS / \(bitrate / 1_000_000) Mbps / KF every 10s for \(serviceName)")
@@ -3639,6 +3705,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             height: captureHeight,
             captureFPS: Int32(fps)
         )
+        recorder.onCaptureFPSUpdate = { [weak self] measuredFPS in
+            DispatchQueue.main.async {
+                self?.capturedFPS = String(format: "%.1f FPS", measuredFPS)
+            }
+        }
         recorder.captureAudio = audioEnabled
         recorder.audioEncoder = audioEnc
         pipelines[connectionId]?.screenRecorder = recorder
@@ -3652,6 +3723,10 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     private var encodedFrameCount: Int = 0
 
     func videoEncoder(_ encoder: VideoEncoder, didEncode data: Data, for connectionId: UUID, isKeyframe: Bool) {
+        encodedStatsLock.lock()
+        encodedFrameCountWindow += 1
+        encodedStatsLock.unlock()
+
         guard let pipeline = pipelines[connectionId] else { return }
 
         encodedFrameCount += 1

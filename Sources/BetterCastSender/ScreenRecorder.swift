@@ -12,6 +12,10 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var width: Int
     private var height: Int
     private var captureFPS: Int32
+    var onCaptureFPSUpdate: ((Double) -> Void)?
+    private let captureMetricsLock = NSLock()
+    private var captureMetricStartTimeNs: UInt64?
+    private var captureMetricFrameCount = 0
 
     init(videoEncoder: VideoEncoder, targetDisplayID: CGDirectDisplayID? = nil, width: Int = 1920, height: Int = 1080, captureFPS: Int32 = 120) {
         self.videoEncoder = videoEncoder
@@ -66,7 +70,7 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             config.width = width
             config.height = height
             config.minimumFrameInterval = CMTime(value: 1, timescale: captureFPS)
-            config.queueDepth = captureFPS > 60 ? 8 : 4
+            config.queueDepth = 2
             config.capturesAudio = captureAudio
 
             let stream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -103,6 +107,27 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         switch type {
         case .screen:
             frameCount += 1
+            let now = DispatchTime.now().uptimeNanoseconds
+            var measuredFPS: Double?
+            captureMetricsLock.lock()
+            if let startTime = captureMetricStartTimeNs {
+                captureMetricFrameCount += 1
+                let elapsed = now - startTime
+                if elapsed >= 1_000_000_000 {
+                    measuredFPS = Double(captureMetricFrameCount) * 1_000_000_000 / Double(elapsed)
+                    captureMetricStartTimeNs = now
+                    captureMetricFrameCount = 0
+                }
+            } else {
+                captureMetricStartTimeNs = now
+                captureMetricFrameCount = 1
+            }
+            captureMetricsLock.unlock()
+
+            if let measuredFPS {
+                onCaptureFPSUpdate?(measuredFPS)
+            }
+
             if frameCount % 300 == 0 {
                 LogManager.shared.log("ScreenRecorder: Captured frame \(frameCount)")
             }

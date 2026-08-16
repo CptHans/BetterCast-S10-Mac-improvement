@@ -22,10 +22,13 @@
 
 #import "VirtualDisplay.h"
 
-id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, NSString *name, unsigned int serialNum) {
+id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, int refreshRate, NSString *name, unsigned int serialNum) {
 
     CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
     settings.hiDPI = hiDPI;
+
+    int physicalWidth = hiDPI ? width * 2 : width;
+    int physicalHeight = hiDPI ? height * 2 : height;
 
     CGVirtualDisplayDescriptor *descriptor = [[CGVirtualDisplayDescriptor alloc] init];
     descriptor.queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
@@ -36,22 +39,18 @@ id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, NSString *na
     descriptor.bluePrimary = CGPointMake(0.1494, 0.0557);
     descriptor.greenPrimary = CGPointMake(0.2559, 0.6983);
     descriptor.redPrimary = CGPointMake(0.6797, 0.3203);
-    descriptor.maxPixelsHigh = height;
-    descriptor.maxPixelsWide = width;
-    descriptor.sizeInMillimeters = CGSizeMake(25.4 * width / ppi, 25.4 * height / ppi);
+    descriptor.maxPixelsHigh = physicalHeight;
+    descriptor.maxPixelsWide = physicalWidth;
+    descriptor.sizeInMillimeters = CGSizeMake(25.4 * physicalWidth / ppi, 25.4 * physicalHeight / ppi);
     descriptor.serialNum = serialNum;
     descriptor.productID = serialNum;
     descriptor.vendorID = 1;
 
     CGVirtualDisplay *display = [[CGVirtualDisplay alloc] initWithDescriptor:descriptor];
 
-    if (settings.hiDPI) {
-        width /= 2;
-        height /= 2;
-    }
     CGVirtualDisplayMode *mode = [[CGVirtualDisplayMode alloc] initWithWidth:width
-                                                                      height:height
-                                                                 refreshRate:60];
+                                                                       height:height
+                                                                  refreshRate:refreshRate];
     settings.modes = @[mode];
 
     if (![display applySettings:settings])

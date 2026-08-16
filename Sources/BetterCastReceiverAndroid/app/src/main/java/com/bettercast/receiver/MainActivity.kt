@@ -5,6 +5,8 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
+import android.os.Build
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -49,6 +51,8 @@ enum class AppMode { RECEIVER, SENDER }
 
 class MainActivity : ComponentActivity() {
 
+    companion object { private const val TAG = "MainActivity" }
+
     private lateinit var receiverViewModel: ReceiverViewModel
     private lateinit var senderViewModel: SenderViewModel
 
@@ -64,6 +68,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        selectHighestDisplayMode()
 
         // Keep screen on
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -96,6 +102,22 @@ class MainActivity : ComponentActivity() {
                     senderViewModel = senderViewModel
                 )
             }
+        }
+    }
+
+    private fun selectHighestDisplayMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val display = windowManager.defaultDisplay
+        val modes = display.supportedModes.toList()
+        val native = modes.firstOrNull { it.modeId == display.mode.modeId }
+        val selected = modes.filter { it.refreshRate <= 120.0f + 0.01f }
+            .maxWithOrNull(compareBy<android.view.Display.Mode> {
+                if (native != null && it.physicalWidth == native.physicalWidth &&
+                    it.physicalHeight == native.physicalHeight) 1 else 0
+            }.thenBy { it.refreshRate }) ?: native
+        if (selected != null) {
+            window.attributes = window.attributes.apply { preferredDisplayModeId = selected.modeId }
+            Log.i(TAG, "Requested display mode ${selected.physicalWidth}x${selected.physicalHeight} @ ${selected.refreshRate}Hz")
         }
     }
 

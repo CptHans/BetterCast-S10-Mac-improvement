@@ -17,6 +17,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".optimized"
+            resValue("string", "app_name", "BetterCast Optimized")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -63,4 +67,5 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation("junit:junit:4.13.2")
 }

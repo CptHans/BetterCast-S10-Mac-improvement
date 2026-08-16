@@ -14,6 +14,7 @@ class VideoEncoder {
     private let bitrate: Int
 
     // Cache for headers so we can re-send them if needed
+    private var cachedVPS: Data?
     private var cachedSPS: Data?
     private var cachedPPS: Data?
 
@@ -22,6 +23,7 @@ class VideoEncoder {
     private let keyframeThrottleInterval: TimeInterval
 
     private var expectedFPS: Int
+    private var callbackErrorCount = 0
 
     init(connectionId: UUID, width: Int, height: Int, bitrate: Int = 20_000_000, expectedFPS: Int = 120, keyframeIntervalSeconds: Double = 10.0, rateLimitWindow: Double = 1.0) {
         self.connectionId = connectionId
@@ -29,12 +31,16 @@ class VideoEncoder {
         self.expectedFPS = expectedFPS
         self.keyframeThrottleInterval = max(0.3, keyframeIntervalSeconds / 3.0) // Allow forced keyframes at 1/3 the interval
         
+        let encoderSpecification = [
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: kCFBooleanTrue as Any
+        ] as CFDictionary
+
         let status = VTCompressionSessionCreate(
             allocator: nil,
             width: Int32(width),
             height: Int32(height),
-            codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: encoderSpecification,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: { (outputCallbackRefCon, _, status, flags, sampleBuffer) in
@@ -55,7 +61,8 @@ class VideoEncoder {
         
         // Configuration for Low-Latency Real-Time Encoding
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ReferenceBufferCount, value: 1 as CFNumber)
         
         let bitrateCF = bitrate as CFNumber
         // DataRateLimits uses BYTES per period. Shorter windows = tighter per-frame control.
@@ -123,9 +130,14 @@ class VideoEncoder {
     }
     
     private func compressionCallback(status: OSStatus, flags: VTEncodeInfoFlags, sampleBuffer: CMSampleBuffer?) {
-        guard let sampleBuffer = sampleBuffer, status == noErr else {
+        guard status == noErr else {
+            callbackErrorCount += 1
+            if callbackErrorCount <= 3 || callbackErrorCount % 300 == 0 {
+                LogManager.shared.log("VideoEncoder: Callback failed \(status), flags=\(flags.rawValue)")
+            }
             return
         }
+        guard let sampleBuffer = sampleBuffer else { return }
         
         // Extract timestamp
         let presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -147,22 +159,25 @@ class VideoEncoder {
             
             if let description = CMSampleBufferGetFormatDescription(sampleBuffer) {
                 var pCount: size_t = 0
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &pCount, nalUnitHeaderLengthOut: nil)
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(description, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &pCount, nalUnitHeaderLengthOut: nil)
                 
-                if pCount >= 2 {
+                if pCount >= 3 {
                     // Extract from description
                      for i in 0..<pCount {
                         var pointer: UnsafePointer<UInt8>?
                         var size: Int = 0
-                        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, parameterSetIndex: i, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(description, parameterSetIndex: i, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
                         if let pointer = pointer {
                             var len = UInt32(size).bigEndian
                             coalescedData.append(Data(bytes: &len, count: 4))
                             coalescedData.append(Data(bytes: pointer, count: size))
                         }
                     }
-                } else if let sps = cachedSPS, let pps = cachedPPS {
+                } else if let vps = cachedVPS, let sps = cachedSPS, let pps = cachedPPS {
                     // Inject from cache
+                    var lenVPS = UInt32(vps.count).bigEndian
+                    coalescedData.append(Data(bytes: &lenVPS, count: 4))
+                    coalescedData.append(vps)
                     var lenSPS = UInt32(sps.count).bigEndian
                     coalescedData.append(Data(bytes: &lenSPS, count: 4))
                     coalescedData.append(sps)
@@ -170,7 +185,7 @@ class VideoEncoder {
                     var lenPPS = UInt32(pps.count).bigEndian
                     coalescedData.append(Data(bytes: &lenPPS, count: 4))
                     coalescedData.append(pps)
-                    LogManager.shared.log("VideoEncoder: Injected Cached SPS/PPS")
+                    LogManager.shared.log("VideoEncoder: Injected Cached VPS/SPS/PPS")
                 }
             }
         }
@@ -220,30 +235,24 @@ class VideoEncoder {
     
     private func extractAndCacheParameterSets(from description: CMVideoFormatDescription) {
         var parameterSetCount: size_t = 0
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &parameterSetCount, nalUnitHeaderLengthOut: nil)
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(description, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &parameterSetCount, nalUnitHeaderLengthOut: nil)
         
-        if parameterSetCount < 2 { return }
+        if parameterSetCount < 3 { return }
         
-        // Extract SPS (Index 0)
-        var spsPointer: UnsafePointer<UInt8>?
-        var spsSize: Int = 0
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, parameterSetIndex: 0, parameterSetPointerOut: &spsPointer, parameterSetSizeOut: &spsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-        
-        // Extract PPS (Index 1)
-        var ppsPointer: UnsafePointer<UInt8>?
-        var ppsSize: Int = 0
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, parameterSetIndex: 1, parameterSetPointerOut: &ppsPointer, parameterSetSizeOut: &ppsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-        
-        if let spsP = spsPointer, let ppsP = ppsPointer {
-            let spsData = Data(bytes: spsP, count: spsSize)
-            let ppsData = Data(bytes: ppsP, count: ppsSize)
-            
-            // Only update if changed
-            if spsData != cachedSPS || ppsData != cachedPPS {
-                cachedSPS = spsData
-                cachedPPS = ppsData
-                LogManager.shared.log("VideoEncoder: Cached new SPS/PPS headers")
-            }
+        var headers: [Data] = []
+        for index in 0..<3 {
+            var pointer: UnsafePointer<UInt8>?
+            var size = 0
+            let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(description, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+            guard status == noErr, let pointer else { return }
+            headers.append(Data(bytes: pointer, count: size))
+        }
+
+        if headers[0] != cachedVPS || headers[1] != cachedSPS || headers[2] != cachedPPS {
+            cachedVPS = headers[0]
+            cachedSPS = headers[1]
+            cachedPPS = headers[2]
+            LogManager.shared.log("VideoEncoder: Cached new VPS/SPS/PPS headers")
         }
     }
 }

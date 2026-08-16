@@ -126,7 +126,7 @@ class TcpClient {
     }
 
     /**
-     * Check if a frame contains a keyframe (IDR NALU type 5) or SPS (type 7).
+     * Check if a frame contains an HEVC IRAP keyframe or VPS/SPS.
      * Frame format: [8 bytes PTS][4-byte NALU length][NALU data]...
      */
     private fun isKeyframe(frameData: ByteArray): Boolean {
@@ -139,8 +139,8 @@ class TcpClient {
                     (frameData[offset + 3].toInt() and 0xFF)
             offset += 4
             if (naluLen <= 0 || offset + naluLen > frameData.size) break
-            val naluType = frameData[offset].toInt() and 0x1F
-            if (naluType == 5 || naluType == 7) return true // IDR or SPS
+            val naluType = (frameData[offset].toInt() and 0x7E) shr 1
+            if (naluType in 16..23 || naluType == 32 || naluType == 33) return true
             offset += naluLen
         }
         return false

@@ -19,7 +19,7 @@ echo "============================================"
 swift build -c release --arch arm64 --arch x86_64
 
 # Define Paths
-BUILD_DIR=".build/apple/Products/Release"
+BUILD_DIR=".build/out/Products/Release"
 APP_NAME="BetterCast.app"
 DMG_NAME="BetterCast.dmg"
 DMG_STAGING="dmg_staging"

@@ -2,6 +2,8 @@ package com.bettercast.receiver.ui
 
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.os.Build
+import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -216,14 +218,17 @@ private fun ConnectedView(viewModel: ReceiverViewModel, statusMessage: String) {
     Box(modifier = Modifier.fillMaxSize()) {
         // SurfaceView for video rendering
         AndroidView(
-            factory = { context ->
-                SurfaceView(context).apply {
+                factory = { context ->
+                    SurfaceView(context).apply {
+                    val view = this
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
+                            configureRefreshRate(view)
                             viewModel.videoDecoder.setSurface(holder.surface)
                         }
 
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            configureRefreshRate(view)
                         }
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -288,6 +293,26 @@ private fun ConnectedView(viewModel: ReceiverViewModel, statusMessage: String) {
                 Text("Disconnect", fontSize = 12.sp)
             }
         }
+    }
+}
+
+private fun configureRefreshRate(surfaceView: SurfaceView) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    val display = surfaceView.display ?: return
+    val refresh = display.supportedModes.map { it.refreshRate }
+        .filter { it <= 120.0f + 0.01f }.maxOrNull() ?: return
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surfaceView.holder.surface.setFrameRate(
+                refresh, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                android.view.Surface.CHANGE_FRAME_RATE_ALWAYS
+            )
+        } else {
+            surfaceView.holder.surface.setFrameRate(refresh, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        }
+        Log.i("ReceiverScreen", "Requested Surface frame rate ${refresh}Hz")
+    } catch (e: RuntimeException) {
+        Log.w("ReceiverScreen", "Surface frame-rate request unavailable", e)
     }
 }
 
