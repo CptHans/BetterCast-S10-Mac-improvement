@@ -7,11 +7,20 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-# Sender mode (screen capture + encode + stream)
-option(ENABLE_SENDER "Enable sender mode (screen capture + H.264 encode)" OFF)
+# Sender mode (screen capture + encode + stream). Linux sender output for the
+# optimized Android receiver is HEVC; Windows retains its existing H.264 path.
+option(ENABLE_SENDER "Enable sender mode (screen capture + platform encoder)" OFF)
 
 # Qt6 components
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network OpenGLWidgets Multimedia)
+
+# QScreenCapture starts at Qt 6.5, while the Qt-provided Wayland
+# portal/PipeWire implementation needed by this sender arrived in Qt 6.8.
+# Keep this Linux-sender-only so the existing Windows/macOS common sender build
+# remains compatible with its Qt.
+if(ENABLE_SENDER AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Multimedia)
+endif()
 
 # FFmpeg — try multiple discovery methods
 # 1. vcpkg / CMake find_package (works on Windows CI)
@@ -143,7 +152,10 @@ if(ENABLE_SENDER)
             sender/VirtualDisplayVDD.h
         )
     endif()
-    # TODO: Linux PipeWire capture
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND SOURCES sender/ScreenCaptureLinux.cpp)
+        list(APPEND HEADERS sender/ScreenCaptureLinux.h)
+    endif()
 endif()
 
 # Qt resource file (embeds app icon PNG)

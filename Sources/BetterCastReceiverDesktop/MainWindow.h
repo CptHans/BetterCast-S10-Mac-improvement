@@ -83,6 +83,7 @@ private slots:
     void onReportIssue();
 #ifdef ENABLE_SENDER
     void onSendScreenClicked();
+    void onSendAdbClicked();
     void onStopSendingClicked();
     void onReceiverDiscovered(const DiscoveredService& service);
     void onReceiverSelected(int index);
@@ -164,7 +165,9 @@ private:
     QSpinBox* m_bitrateSpinBox = nullptr;
     QPushButton* m_sendBtn = nullptr;
     QPushButton* m_stopSendBtn = nullptr;
+    QPushButton* m_sendAdbBtn = nullptr;
     QLabel* m_senderStatusLabel = nullptr;
+    bool m_senderAdbSetupInProgress = false;
 
     // Virtual Display (VDD) controls
     QComboBox* m_monitorCombo = nullptr;

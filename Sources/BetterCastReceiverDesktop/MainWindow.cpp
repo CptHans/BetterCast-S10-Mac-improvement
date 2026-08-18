@@ -12,7 +12,9 @@
 #include "ServiceDiscovery.h"
 #ifdef ENABLE_SENDER
 #include "sender/SenderController.h"
+#ifdef _WIN32
 #include "sender/VirtualDisplayVDD.h"
+#endif
 #endif
 
 #include <QVBoxLayout>
@@ -21,6 +23,7 @@
 #include <QScrollArea>
 #include <QScreen>
 #include <QApplication>
+#include <QCoreApplication>
 #include <QClipboard>
 #include <QDesktopServices>
 #include <QMessageBox>
@@ -31,6 +34,7 @@
 #include <QUrl>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QPointer>
 #include <thread>
 
 // ─── Dark theme stylesheet ─────────────────────────────────────────────────────
@@ -243,13 +247,19 @@ MainWindow::MainWindow(QWidget* parent)
         LogManager::instance().log("Sender error: " + msg);
     });
     connect(m_sender, &SenderController::connected, this, [this]() {
-        if (m_senderStatusLabel) m_senderStatusLabel->setText("Sending screen...");
-        LogManager::instance().log("Sender: Connected and streaming");
+        if (m_senderStatusLabel) m_senderStatusLabel->setText("Connected — waiting for capture and encoder initialization...");
+        LogManager::instance().log("Sender: TCP connected; waiting for capture and encoder initialization");
     });
     connect(m_sender, &SenderController::stopped, this, [this]() {
         if (m_sendBtn) m_sendBtn->setEnabled(true);
         if (m_stopSendBtn) m_stopSendBtn->setEnabled(false);
         if (m_sendHostEdit) m_sendHostEdit->setEnabled(true);
+        if (m_receiverCombo) m_receiverCombo->setEnabled(m_receiverCombo->count() > 1);
+        if (m_monitorCombo) m_monitorCombo->setEnabled(true);
+        if (m_fpsSpinBox) m_fpsSpinBox->setEnabled(true);
+        if (m_bitrateSpinBox) m_bitrateSpinBox->setEnabled(true);
+        if (m_sendAdbBtn) m_sendAdbBtn->setEnabled(true);
+        m_senderAdbSetupInProgress = false;
     });
 
     // mDNS browsing for receiver discovery
@@ -528,7 +538,8 @@ void MainWindow::setupSendPage() {
 
     layout->addSpacing(8);
 
-    // ─── Virtual Display card ──────────────────────────────────────────
+    // ─── Virtual Display / Wayland guidance ─────────────────────────────
+#ifdef _WIN32
     auto* vddCard = makeCard("Virtual Display (Extend Screen)");
     auto* vddLayout = new QVBoxLayout(vddCard);
     vddLayout->setSpacing(10);
@@ -621,13 +632,31 @@ void MainWindow::setupSendPage() {
     vddLayout->addLayout(vddBtnRow);
 
     layout->addWidget(vddCard);
+#elif defined(__linux__)
+    auto* portalCard = makeCard("Wayland Screen Sharing");
+    auto* portalLayout = new QVBoxLayout(portalCard);
+    auto* portalInfo = new QLabel(
+        "BetterCast uses the desktop portal and PipeWire. Select a monitor below, then allow "
+        "the portal chooser when it appears; your compositor may make the portal choice authoritative.\n\n"
+        "Portable virtual-display creation is not available on Linux in this first sender version. "
+        "Linux sends HEVC and prefers NVIDIA NVENC (libx265 is a clearly logged software fallback).");
+    portalInfo->setStyleSheet("font-size: 12px; color: #888;");
+    portalInfo->setWordWrap(true);
+    portalLayout->addWidget(portalInfo);
+    layout->addWidget(portalCard);
+#endif
 
     // ─── Monitor Selection card ────────────────────────────────────────
     auto* monCard = makeCard("Monitor to Stream");
     auto* monLayout = new QVBoxLayout(monCard);
     monLayout->setSpacing(10);
 
+#ifdef __linux__
+    auto* monDesc = new QLabel(
+        "Select a preferred display. Under Wayland, the system portal chooser makes the final selection:");
+#else
     auto* monDesc = new QLabel("Select which display to capture and stream:");
+#endif
     monDesc->setStyleSheet("font-size: 12px; color: #888;");
     monLayout->addWidget(monDesc);
 
@@ -655,6 +684,7 @@ void MainWindow::setupSendPage() {
     onRefreshMonitors();
 
     // Enable Remove button if virtual displays already exist from previous sessions
+#ifdef _WIN32
     if (m_removeVddBtn && m_monitorCombo) {
         for (int i = 0; i < m_monitorCombo->count(); i++) {
             QVariantMap data = m_monitorCombo->itemData(i).toMap();
@@ -664,6 +694,7 @@ void MainWindow::setupSendPage() {
             }
         }
     }
+#endif
 
     // ─── Connection card ───────────────────────────────────────────────
     auto* connCard = makeCard("Target Receiver");
@@ -696,11 +727,39 @@ void MainWindow::setupSendPage() {
     m_sendHostEdit = new QLineEdit();
     m_sendHostEdit->setPlaceholderText("e.g. 192.168.1.50");
     m_sendHostEdit->setFixedWidth(200);
+    connect(m_sendHostEdit, &QLineEdit::textEdited, this, [this](const QString&) {
+        // An ADB tunnel uses 51821 locally; manually typed LAN targets always
+        // go back to the receiver's advertised/default port.
+        m_selectedReceiverPort = 51820;
+    });
     hostRow->addWidget(m_sendHostEdit);
     hostRow->addStretch();
     connLayout->addLayout(hostRow);
 
     layout->addWidget(connCard);
+
+    // ─── Android USB (ADB) card ─────────────────────────────────────────
+#ifdef __linux__
+    auto* senderAdbCard = makeCard("Android Tablet (USB ADB)");
+    auto* senderAdbLayout = new QVBoxLayout(senderAdbCard);
+    senderAdbLayout->setSpacing(8);
+    m_sendAdbBtn = new QPushButton("Send to Android via USB (ADB)");
+    m_sendAdbBtn->setStyleSheet(
+        "QPushButton { background-color: #3ddc84; color: black; font-weight: bold; "
+        "padding: 9px 18px; border-radius: 7px; font-size: 13px; border: none; }"
+        "QPushButton:hover { background-color: #50e898; }"
+        "QPushButton:disabled { background-color: #2a2a2a; color: #666; }");
+    connect(m_sendAdbBtn, &QPushButton::clicked, this, &MainWindow::onSendAdbClicked);
+    senderAdbLayout->addWidget(m_sendAdbBtn);
+    auto* senderAdbInfo = new QLabel(
+        "Connect an authorized USB-debugging device, open the optimized Android receiver so it is "
+        "listening on port 51820, then use this button. BetterCast creates adb forward "
+        "localhost:51821 → device:51820 before starting the stream.");
+    senderAdbInfo->setStyleSheet("font-size: 11px; color: #666;");
+    senderAdbInfo->setWordWrap(true);
+    senderAdbLayout->addWidget(senderAdbInfo);
+    layout->addWidget(senderAdbCard);
+#endif
 
     // ─── Quality card ──────────────────────────────────────────────────
     auto* qualCard = makeCard("Stream Quality");
@@ -762,7 +821,11 @@ void MainWindow::setupSendPage() {
     layout->addLayout(btnRow);
 
     // Status
+#ifdef __linux__
+    m_senderStatusLabel = new QLabel("Select a monitor and receiver to start HEVC streaming (NVENC preferred)");
+#else
     m_senderStatusLabel = new QLabel("Select a monitor and receiver to start streaming");
+#endif
     m_senderStatusLabel->setStyleSheet("font-size: 12px; color: #888;");
     m_senderStatusLabel->setWordWrap(true);
     layout->addWidget(m_senderStatusLabel);
@@ -1219,6 +1282,7 @@ void MainWindow::attemptAdbReconnect() {
 
 #ifdef ENABLE_SENDER
 void MainWindow::onSendScreenClicked() {
+    if (!m_sender || m_senderAdbSetupInProgress) return;
     QString host = m_sendHostEdit->text().trimmed();
     if (host.isEmpty()) {
         m_senderStatusLabel->setText("Enter a receiver IP address first");
@@ -1229,19 +1293,31 @@ void MainWindow::onSendScreenClicked() {
     // Apply selected monitor to sender controller
     if (m_monitorCombo && m_monitorCombo->currentIndex() >= 0) {
         QVariantMap monData = m_monitorCombo->currentData().toMap();
+#ifdef _WIN32
         int adapterIdx = monData.value("adapter", 0).toInt();
         int outputIdx = monData.value("output", 0).toInt();
         QString displayName = monData.value("displayName").toString();
         m_sender->setMonitorIndex(adapterIdx, outputIdx);
         m_sender->setDisplayName(displayName);
         LogManager::instance().log(QString("Capturing monitor: %1 (adapter %2, output %3)")
-                                       .arg(m_monitorCombo->currentText())
-                                       .arg(adapterIdx).arg(outputIdx));
+                                        .arg(m_monitorCombo->currentText())
+                                        .arg(adapterIdx).arg(outputIdx));
+#else
+        const int screenIndex = monData.value("screenIndex", 0).toInt();
+        const QString displayName = monData.value("displayName").toString();
+        m_sender->setScreenIndex(screenIndex);
+        m_sender->setDisplayName(displayName);
+        LogManager::instance().log(QString("Capturing monitor: %1 (screen %2)")
+                                       .arg(m_monitorCombo->currentText()).arg(screenIndex));
+#endif
     }
 
     m_sendBtn->setEnabled(false);
     m_stopSendBtn->setEnabled(true);
     m_sendHostEdit->setEnabled(false);
+    if (m_receiverCombo) m_receiverCombo->setEnabled(false);
+    if (m_monitorCombo) m_monitorCombo->setEnabled(false);
+    if (m_sendAdbBtn) m_sendAdbBtn->setEnabled(false);
     m_fpsSpinBox->setEnabled(false);
     m_bitrateSpinBox->setEnabled(false);
     m_senderStatusLabel->setText("Starting sender...");
@@ -1250,11 +1326,67 @@ void MainWindow::onSendScreenClicked() {
     int fps = m_fpsSpinBox->value();
     int bitrate = m_bitrateSpinBox->value();
     LogManager::instance().log(QString("Starting sender to %1 at %2 FPS, %3 Mbps")
-                                   .arg(host).arg(fps).arg(bitrate));
-    m_sender->startSending(host, m_selectedReceiverPort, fps, bitrate);
+                                    .arg(host).arg(fps).arg(bitrate));
+    if (!m_sender->startSending(host, m_selectedReceiverPort, fps, bitrate)) {
+        m_sendBtn->setEnabled(true);
+        m_stopSendBtn->setEnabled(false);
+        m_sendHostEdit->setEnabled(true);
+        if (m_receiverCombo) m_receiverCombo->setEnabled(m_receiverCombo->count() > 1);
+        if (m_monitorCombo) m_monitorCombo->setEnabled(true);
+        if (m_sendAdbBtn) m_sendAdbBtn->setEnabled(true);
+        m_fpsSpinBox->setEnabled(true);
+        m_bitrateSpinBox->setEnabled(true);
+        m_senderStatusLabel->setText("Sender could not start — see logs for details");
+        m_senderStatusLabel->setStyleSheet("font-size: 12px; color: #d32f2f;");
+    }
+}
+
+void MainWindow::onSendAdbClicked() {
+    if (m_senderAdbSetupInProgress || !m_sendAdbBtn) return;
+
+    m_senderAdbSetupInProgress = true;
+    m_sendAdbBtn->setEnabled(false);
+    m_sendBtn->setEnabled(false);
+    m_senderStatusLabel->setText("Setting up USB ADB forwarding to Android port 51820...");
+    m_senderStatusLabel->setStyleSheet("font-size: 12px; color: #4da6ff;");
+    LogManager::instance().log("Sender: starting ADB forward for Android receiver");
+
+    // AdbHelper uses blocking QProcess calls. Keep all of that out of the UI
+    // thread and use a local helper so closing MainWindow cannot leave a worker
+    // with a dangling pointer to its child AdbHelper.
+    const QPointer<MainWindow> window(this);
+    const QPointer<QCoreApplication> application(QCoreApplication::instance());
+    std::thread([window, application]() {
+        AdbHelper helper;
+        const bool success = helper.setupForward(51820);
+        const uint16_t localPort = helper.lastLocalPort();
+        if (!application) return;
+        QMetaObject::invokeMethod(application.data(), [window, success, localPort]() {
+            if (!window) return;
+            window->m_senderAdbSetupInProgress = false;
+            if (window->m_sendAdbBtn) window->m_sendAdbBtn->setEnabled(true);
+
+            if (!success || localPort == 0) {
+                if (window->m_sendBtn) window->m_sendBtn->setEnabled(true);
+                window->m_senderStatusLabel->setText(
+                    "ADB forwarding failed. Authorize USB debugging, select one device, and confirm the "
+                    "optimized Android receiver is open and listening.");
+                window->m_senderStatusLabel->setStyleSheet("font-size: 12px; color: #d32f2f;");
+                LogManager::instance().log("Sender: ADB forward failed");
+                return;
+            }
+
+            window->m_sendHostEdit->setText("127.0.0.1");
+            window->m_selectedReceiverPort = localPort;
+            LogManager::instance().log(
+                QString("Sender: ADB tunnel ready — connecting to localhost:%1").arg(localPort));
+            window->onSendScreenClicked();
+        }, Qt::QueuedConnection);
+    }).detach();
 }
 
 void MainWindow::onCreateVirtualDisplay() {
+#ifdef _WIN32
     if (!m_sender || !m_sender->vdd()) return;
 
     QSize res = m_vddResolutionCombo->currentData().toSize();
@@ -1292,9 +1424,15 @@ void MainWindow::onCreateVirtualDisplay() {
             }
         });
     }).detach();
+#else
+    if (m_vddStatusLabel) {
+        m_vddStatusLabel->setText("Virtual display creation is only available on Windows.");
+    }
+#endif
 }
 
 void MainWindow::onRemoveVirtualDisplay() {
+#ifdef _WIN32
     if (!m_sender || !m_sender->vdd()) return;
 
     m_removeVddBtn->setEnabled(false);
@@ -1314,13 +1452,20 @@ void MainWindow::onRemoveVirtualDisplay() {
             onRefreshMonitors();
         });
     }).detach();
+#else
+    if (m_vddStatusLabel) {
+        m_vddStatusLabel->setText("Virtual display removal is only available on Windows.");
+    }
+#endif
 }
 
 void MainWindow::onRefreshMonitors() {
-    if (!m_monitorCombo || !m_sender || !m_sender->vdd()) return;
+    if (!m_monitorCombo) return;
 
     m_monitorCombo->clear();
 
+#ifdef _WIN32
+    if (!m_sender || !m_sender->vdd()) return;
     auto monitors = m_sender->vdd()->enumerateMonitors();
     if (monitors.isEmpty()) {
         m_monitorCombo->addItem("No monitors detected (adapter 0, output 0)");
@@ -1350,15 +1495,46 @@ void MainWindow::onRefreshMonitors() {
     }
 
     LogManager::instance().log(QString("Found %1 monitor(s)").arg(monitors.size()));
+#else
+    const QList<QScreen*> screens = QGuiApplication::screens();
+    if (screens.isEmpty()) {
+        m_monitorCombo->addItem("No active screens detected");
+        QVariantMap defaultData;
+        defaultData["screenIndex"] = 0;
+        m_monitorCombo->setItemData(0, defaultData);
+        LogManager::instance().log("No active QScreen detected for sender capture");
+        return;
+    }
+    for (int index = 0; index < screens.size(); ++index) {
+        QScreen* screen = screens.at(index);
+        const QRect geometry = screen->geometry();
+        const QString screenName = screen->name().isEmpty()
+            ? QString("Screen %1").arg(index + 1)
+            : screen->name();
+        const QString label = QString("%1  %2x%3")
+            .arg(screenName).arg(geometry.width()).arg(geometry.height());
+        QVariantMap data;
+        data["screenIndex"] = index;
+        data["displayName"] = screenName;
+        m_monitorCombo->addItem(label, data);
+    }
+    LogManager::instance().log(QString("Found %1 screen(s) via QGuiApplication").arg(screens.size()));
+#endif
 }
 
 void MainWindow::onMonitorSelected(int index) {
     if (!m_monitorCombo || index < 0) return;
     QVariantMap data = m_monitorCombo->itemData(index).toMap();
+#ifdef _WIN32
     LogManager::instance().log(QString("Selected monitor: %1 (adapter %2, output %3)")
+                                    .arg(m_monitorCombo->currentText())
+                                    .arg(data.value("adapter", 0).toInt())
+                                    .arg(data.value("output", 0).toInt()));
+#else
+    LogManager::instance().log(QString("Selected monitor: %1 (screen %2)")
                                    .arg(m_monitorCombo->currentText())
-                                   .arg(data.value("adapter", 0).toInt())
-                                   .arg(data.value("output", 0).toInt()));
+                                   .arg(data.value("screenIndex", 0).toInt()));
+#endif
 }
 
 void MainWindow::onStopSendingClicked() {
@@ -1367,6 +1543,10 @@ void MainWindow::onStopSendingClicked() {
     m_senderStatusLabel->setStyleSheet("font-size: 12px; color: #888;");
     m_fpsSpinBox->setEnabled(true);
     m_bitrateSpinBox->setEnabled(true);
+    if (m_receiverCombo) m_receiverCombo->setEnabled(m_receiverCombo->count() > 1);
+    if (m_monitorCombo) m_monitorCombo->setEnabled(true);
+    if (m_sendAdbBtn) m_sendAdbBtn->setEnabled(true);
+    m_senderAdbSetupInProgress = false;
     LogManager::instance().log("Sender stopped");
 }
 

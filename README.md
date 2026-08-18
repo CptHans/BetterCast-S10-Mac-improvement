@@ -71,9 +71,14 @@ Frames are sent as length-prefixed TCP messages with a 1-byte type tag:
 
 ```
 [4-byte big-endian length] [1-byte type] [payload]
-  type 0x01 = H.264 video (AVCC NALUs, no Annex B start codes)
+  type 0x01 = video (receiver-specific AVCC NALUs, no Annex B start codes)
   type 0x02 = AAC-LC audio (raw frames, no ADTS header)
 ```
+
+The optimized Android receiver expects `type 0x01` payloads as an 8-byte
+little-endian nanosecond PTS followed by 4-byte-big-endian-length-prefixed
+**HEVC** NAL units. HEVC VPS/SPS/PPS are included before IRAP/key frames.
+Older desktop and legacy-receiver compatibility paths may still use H.264.
 
 Legacy receivers (pre-1.3 iOS / Mac Swift) use a different framing without the type byte; the desktop receiver auto-detects the format on the first frame of each connection.
 
