@@ -1,6 +1,8 @@
 import Foundation
 import ScreenCaptureKit
 import CoreMedia
+import CoreGraphics
+import CoreVideo
 
 class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
@@ -13,18 +15,35 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var height: Int
     private var captureFPS: Int32
     private let colorDepth: ColorDepth
+    private let useNV12Capture: Bool
+    private let useDedicatedCaptureQueue: Bool
+    private let wideColorGamut: Bool
+    private let hdrEnabled: Bool
+    private let screenSampleQueue: DispatchQueue?
+    private let audioSampleQueue: DispatchQueue?
     var onCaptureFPSUpdate: ((Double) -> Void)?
     private let captureMetricsLock = NSLock()
     private var captureMetricStartTimeNs: UInt64?
     private var captureMetricFrameCount = 0
 
-    init(videoEncoder: VideoEncoder, targetDisplayID: CGDirectDisplayID? = nil, width: Int = 1920, height: Int = 1080, captureFPS: Int32 = 120, colorDepth: ColorDepth = .tenBit) {
+    init(videoEncoder: VideoEncoder, targetDisplayID: CGDirectDisplayID? = nil, width: Int = 1920, height: Int = 1080, captureFPS: Int32 = 120, colorDepth: ColorDepth = .tenBit, useNV12Capture: Bool = false, useDedicatedCaptureQueue: Bool = false, wideColorGamut: Bool = false, hdrEnabled: Bool = false) {
         self.videoEncoder = videoEncoder
         self.targetDisplayID = targetDisplayID
         self.width = width
         self.height = height
         self.captureFPS = captureFPS
         self.colorDepth = colorDepth
+        self.useNV12Capture = useNV12Capture && colorDepth == .eightBit
+        self.useDedicatedCaptureQueue = useDedicatedCaptureQueue
+        self.wideColorGamut = wideColorGamut
+        self.hdrEnabled = hdrEnabled
+        if useDedicatedCaptureQueue {
+            self.screenSampleQueue = DispatchQueue(label: "com.bettercast.sender.screen-capture", qos: .userInitiated)
+            self.audioSampleQueue = DispatchQueue(label: "com.bettercast.sender.audio-capture", qos: .userInitiated)
+        } else {
+            self.screenSampleQueue = nil
+            self.audioSampleQueue = nil
+        }
         super.init()
     }
     
@@ -68,20 +87,59 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             
             let filter = SCContentFilter(display: display, excludingWindows: [])
             
-            let config = SCStreamConfiguration()
+            let config: SCStreamConfiguration
+            let effectiveHDREnabled: Bool
+            if hdrEnabled {
+                if #available(macOS 15.0, *) {
+                    config = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
+                    effectiveHDREnabled = true
+                } else {
+                    config = SCStreamConfiguration()
+                    effectiveHDREnabled = false
+                }
+            } else {
+                config = SCStreamConfiguration()
+                effectiveHDREnabled = false
+            }
             config.width = width
             config.height = height
             config.minimumFrameInterval = CMTime(value: 1, timescale: captureFPS)
             config.queueDepth = 2
             config.capturesAudio = captureAudio
-            config.pixelFormat = colorDepth == .eightBit ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_ARGB2101010LEPacked
-            let captureFormat = colorDepth == .eightBit ? "32BGRA" : "ARGB2101010LEPacked (l10r)"
-            LogManager.shared.log("ScreenRecorder: Capture format: \(captureFormat), \(colorDepth.label)")
+            if effectiveHDREnabled {
+                config.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                config.colorSpaceName = CGColorSpace.itur_2020_PQ
+                config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+            } else {
+                config.pixelFormat = colorDepth == .eightBit
+                    ? (useNV12Capture ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA)
+                    : kCVPixelFormatType_ARGB2101010LEPacked
+                if wideColorGamut {
+                    config.colorSpaceName = CGColorSpace.itur_2020
+                    if useNV12Capture {
+                        config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+                    }
+                }
+            }
+            let captureFormat: String
+            let streamMode: String
+            if effectiveHDREnabled {
+                captureFormat = "x420 (420YpCbCr10BiPlanarVideoRange)"
+                streamMode = "HDR BT.2020 PQ"
+            } else {
+                captureFormat = colorDepth == .eightBit
+                    ? (useNV12Capture ? "NV12 (420YpCbCr8BiPlanarFullRange)" : "32BGRA")
+                    : "ARGB2101010LEPacked (l10r)"
+                streamMode = wideColorGamut ? "Wide BT.2020 SDR" : "BT.709/default"
+            }
+            LogManager.shared.log("ScreenRecorder: Capture format: \(captureFormat), \(colorDepth.label), mode: \(streamMode), actual pixel format: \(config.pixelFormat)")
 
             let stream = SCStream(filter: filter, configuration: config, delegate: self)
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
+            let screenQueue = screenSampleQueue ?? .global(qos: .userInitiated)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: screenQueue)
             if captureAudio {
-                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
+                let audioQueue = audioSampleQueue ?? .global(qos: .userInitiated)
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
                 LogManager.shared.log("ScreenRecorder: Audio capture enabled")
             }
             

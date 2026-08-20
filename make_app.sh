@@ -5,13 +5,13 @@ set -e
 
 VERSION="v8"
 
-# Code signing identity (Developer ID Application certificate)
-# Set to "-" for ad-hoc signing (local use), or your Developer ID for distribution
-SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: STEPHEN JAN LOVINO (TQ8F92XYBL)}"
+# Keep local builds on one identity so macOS permissions remain attached.
+# Set to "-" for ad-hoc signing, or override for distribution builds.
+SIGN_IDENTITY="${SIGN_IDENTITY:-6D9D6DC54EE1EF4B7FBF8FDBFA443278F9DAC54E}"
 
 # Apple ID for notarization (set via environment or here)
 APPLE_ID="${APPLE_ID:-}"
-TEAM_ID="TQ8F92XYBL"
+TEAM_ID="246AC97DAU"
 
 echo "============================================"
 echo "  Building BetterCast $VERSION (Universal Binary)"
@@ -40,6 +40,17 @@ cp "assets/branding/BetterCastIcon.icns" "$APP_NAME/Contents/Resources/AppIcon.i
 
 # Code sign with entitlements
 codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" --entitlements "BetterCastSender-Release.entitlements" "$APP_NAME"
+
+# Keep the installed app in sync with this build. Set INSTALL_TO_APPLICATIONS=0
+# when producing artifacts without replacing the local installation.
+INSTALL_TO_APPLICATIONS="${INSTALL_TO_APPLICATIONS:-1}"
+if [ "$INSTALL_TO_APPLICATIONS" = "1" ]; then
+    INSTALL_PATH="/Applications/$APP_NAME"
+    echo "Installing optimized build to $INSTALL_PATH..."
+    rm -rf "$INSTALL_PATH"
+    ditto "$APP_NAME" "$INSTALL_PATH"
+    codesign --verify --deep --strict "$INSTALL_PATH"
+fi
 
 # ============================================
 # Create DMG
@@ -82,16 +93,26 @@ else
     echo "Skipping notarization (set APPLE_ID and APP_PASSWORD to enable)"
 fi
 
+# The installed app is authoritative. Avoid leaving another discoverable bundle
+# with the same identifier for Launch Services and privacy settings to select.
+if [ "$INSTALL_TO_APPLICATIONS" = "1" ]; then
+    rm -rf "$APP_NAME"
+fi
+
 echo ""
 echo "============================================"
 echo "  Build Complete!"
 echo "============================================"
-echo "App:"
-echo "  - $APP_NAME (signed: $SIGN_IDENTITY)"
+if [ "$INSTALL_TO_APPLICATIONS" = "1" ]; then
+    echo "Installed app:"
+    echo "  - /Applications/$APP_NAME (signed: $SIGN_IDENTITY)"
+else
+    echo "App:"
+    echo "  - $APP_NAME (signed: $SIGN_IDENTITY)"
+fi
 echo "DMG:"
 echo "  - $DMG_NAME"
 echo ""
-echo "Installation:"
-echo "  1. Open the DMG and drag BetterCast to Applications"
-echo "  2. Grant Screen Recording permission when prompted"
-echo "  3. Grant Accessibility permission when prompted"
+echo "Permissions:"
+echo "  1. Grant Screen Recording permission when requested"
+echo "  2. Grant Accessibility permission when requested"

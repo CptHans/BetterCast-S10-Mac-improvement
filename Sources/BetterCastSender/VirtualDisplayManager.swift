@@ -37,19 +37,35 @@ class VirtualDisplayManager {
     
     /// Creates a virtual display with the specified resolution
     /// - Returns: The CGDirectDisplayID of the created virtual display, or nil if creation failed
-    func createDisplay(resolution: Resolution, refreshRate: Int = 120) -> CGDirectDisplayID? {
+    func createDisplay(
+        resolution: Resolution,
+        refreshRate: Int = 120,
+        wideColorGamut: Bool = false,
+        hdrEnabled: Bool = false
+    ) -> CGDirectDisplayID? {
         return createDisplay(
             width: resolution.width,
             height: resolution.height,
             ppi: resolution.ppi,
             hiDPI: resolution.hiDPI,
             name: resolution.name,
-            refreshRate: refreshRate
+            refreshRate: refreshRate,
+            wideColorGamut: wideColorGamut,
+            hdrEnabled: hdrEnabled
         )
     }
     
     /// Creates a virtual display with custom parameters
-    func createDisplay(width: Int, height: Int, ppi: Int, hiDPI: Bool, name: String, refreshRate: Int = 120) -> CGDirectDisplayID? {
+    func createDisplay(
+        width: Int,
+        height: Int,
+        ppi: Int,
+        hiDPI: Bool,
+        name: String,
+        refreshRate: Int = 120,
+        wideColorGamut: Bool = false,
+        hdrEnabled: Bool = false
+    ) -> CGDirectDisplayID? {
         // Call the Objective-C function
         guard let display = createVirtualDisplay(
             Int32(width),
@@ -58,7 +74,9 @@ class VirtualDisplayManager {
             hiDPI,
             Int32(refreshRate),
             name,
-            serialNum
+            serialNum,
+            wideColorGamut,
+            hdrEnabled
         ) else {
             LogManager.shared.log("VirtualDisplayManager: Failed to create virtual display")
             return nil
@@ -70,7 +88,8 @@ class VirtualDisplayManager {
         // The CGVirtualDisplay object has a displayID property
         if let displayIDValue = (display as AnyObject).value(forKey: "displayID") as? UInt32 {
             self.displayID = displayIDValue
-            LogManager.shared.log("VirtualDisplayManager: Created virtual display with ID \(displayIDValue)")
+            let colorMode = hdrEnabled ? "HDR Display P3" : (wideColorGamut ? "Display P3" : "sRGB")
+            LogManager.shared.log("VirtualDisplayManager: Created \(colorMode) virtual display with ID \(displayIDValue)")
             return displayIDValue
         }
         

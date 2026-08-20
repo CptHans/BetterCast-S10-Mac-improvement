@@ -46,6 +46,7 @@ import com.bettercast.receiver.ui.ReceiverScreen
 import com.bettercast.receiver.ui.theme.BetterCastReceiverTheme
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
+import kotlin.math.abs
 
 enum class AppMode { RECEIVER, SENDER }
 
@@ -87,6 +88,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             BetterCastReceiverTheme {
                 val requestProjection by senderViewModel.requestProjection.collectAsState()
+                val streamFps by receiverViewModel.streamFps.collectAsState()
+
+                LaunchedEffect(streamFps) {
+                    selectHighestDisplayMode(streamFps)
+                }
 
                 // Launch MediaProjection permission when requested by SenderViewModel
                 LaunchedEffect(requestProjection) {
@@ -105,19 +111,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun selectHighestDisplayMode() {
+    private fun selectHighestDisplayMode(streamFps: Int = 120) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val display = windowManager.defaultDisplay
         val modes = display.supportedModes.toList()
         val native = modes.firstOrNull { it.modeId == display.mode.modeId }
-        val selected = modes.filter { it.refreshRate <= 120.0f + 0.01f }
-            .maxWithOrNull(compareBy<android.view.Display.Mode> {
-                if (native != null && it.physicalWidth == native.physicalWidth &&
-                    it.physicalHeight == native.physicalHeight) 1 else 0
-            }.thenBy { it.refreshRate }) ?: native
+        val nativeModes = modes.filter {
+            native != null && it.physicalWidth == native.physicalWidth &&
+                it.physicalHeight == native.physicalHeight
+        }
+        val nativeModesAtOrBelow120 = nativeModes.filter { it.refreshRate <= 120.0f + 0.01f }
+        val selected = (nativeModesAtOrBelow120.ifEmpty { nativeModes })
+            .minWithOrNull(compareBy<android.view.Display.Mode> { abs(it.refreshRate - streamFps.toFloat()) }
+                .thenByDescending { it.refreshRate })
+            ?: modes.filter { it.refreshRate <= 120.0f + 0.01f }
+                .minWithOrNull(compareBy<android.view.Display.Mode> { abs(it.refreshRate - streamFps.toFloat()) }
+                    .thenByDescending { it.refreshRate })
+            ?: native
         if (selected != null) {
             window.attributes = window.attributes.apply { preferredDisplayModeId = selected.modeId }
-            Log.i(TAG, "Requested display mode ${selected.physicalWidth}x${selected.physicalHeight} @ ${selected.refreshRate}Hz")
+            Log.i(TAG, "Requested window display mode ${selected.physicalWidth}x${selected.physicalHeight} @ ${selected.refreshRate}Hz for stream ${streamFps}Hz")
         }
     }
 

@@ -31,10 +31,12 @@ class VideoDecoder {
 
     private data class FrameData(val annexB: ByteArray, val ptsUs: Long)
 
-    private var codec: MediaCodec? = null
+    @Volatile private var codec: MediaCodec? = null
     private var surface: Surface? = null
     private var isConfigured = false
     @Volatile private var isStarted = false
+    @Volatile private var expectedFps = 120
+    @Volatile private var activeCodecFps: Int? = null
 
     private var cachedVps: ByteArray? = null
     private var cachedSps: ByteArray? = null
@@ -50,6 +52,20 @@ class VideoDecoder {
     private var lastStatsTime: Long = 0
 
     var onKeyframeNeeded: (() -> Unit)? = null
+
+    @Synchronized
+    fun setExpectedFps(fps: Int) {
+        expectedFps = fps
+        val configuredFps = activeCodecFps
+        if (configuredFps != null && configuredFps != fps && surface != null &&
+            cachedVps != null && cachedSps != null && cachedPps != null) {
+            Log.i(TAG, "Reconfiguring decoder from ${configuredFps}Hz to ${fps}Hz")
+            stop()
+            configureCodec(cachedVps!!, cachedSps!!, cachedPps!!)
+            onKeyframeNeeded?.invoke()
+        }
+        Log.i(TAG, "Expected stream FPS set to ${fps}Hz")
+    }
 
     private val frameQueue = LinkedBlockingQueue<FrameData>()
     private var decoderJob: Job? = null
@@ -187,6 +203,7 @@ class VideoDecoder {
         return result
     }
 
+    @Synchronized
     private fun configureCodec(vps: ByteArray, sps: ByteArray, pps: ByteArray) {
         try {
             val format = MediaFormat.createVideoFormat(MIME_TYPE, 2880, 1800)
@@ -204,8 +221,9 @@ class VideoDecoder {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            format.setFloat(MediaFormat.KEY_OPERATING_RATE, 120f)
-            format.setFloat(MediaFormat.KEY_FRAME_RATE, 120f)
+            val configuredFps = expectedFps.toFloat()
+            format.setFloat(MediaFormat.KEY_OPERATING_RATE, configuredFps)
+            format.setFloat(MediaFormat.KEY_FRAME_RATE, configuredFps)
 
             val selected = chooseDecoder()
             val decoder = if (selected == null) MediaCodec.createDecoderByType(MIME_TYPE)
@@ -230,9 +248,10 @@ class VideoDecoder {
             codec = decoder
             isConfigured = true
             isStarted = true
+            activeCodecFps = expectedFps
             lastRenderNs = 0
 
-            Log.d(TAG, "Codec configured and started: ${selected?.info?.name ?: "default"}")
+            Log.d(TAG, "Codec configured and started: ${selected?.info?.name ?: "default"} at ${configuredFps}Hz")
             startDecoderLoop()
             startDrainLoop()
         } catch (e: Exception) {
@@ -278,9 +297,14 @@ class VideoDecoder {
         // Input thread: takes frames in order from queue and feeds to MediaCodec.
         // Blocking take() means no polling, no dropped frames — matches scrcpy's approach.
         decoderJob = scope.launch(Dispatchers.IO) {
-            while (isActive && isStarted) {
+            while (isActive && isStarted && codec === decoder) {
                 val frame = frameQueue.poll(10, TimeUnit.MILLISECONDS) ?: continue
-                feedDataToDecoder(decoder, frame.annexB, frame.ptsUs)
+                try {
+                    feedDataToDecoder(decoder, frame.annexB, frame.ptsUs)
+                } catch (e: Exception) {
+                    if (!isActive || !isStarted || codec !== decoder) break
+                    Log.e(TAG, "Decoder loop error", e)
+                }
             }
         }
     }
@@ -302,7 +326,7 @@ class VideoDecoder {
         // Output thread: renders decoded frames immediately
         drainJob = scope.launch {
             val bufferInfo = MediaCodec.BufferInfo()
-            while (isActive && isStarted) {
+            while (isActive && isStarted && codec === decoder) {
                 try {
                     val outputIndex = decoder.dequeueOutputBuffer(bufferInfo, 8_000)
                     when {
@@ -320,9 +344,27 @@ class VideoDecoder {
                             lastRenderNs = System.nanoTime()
                         }
                         outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val outputFormat = decoder.outputFormat.toString()
+                            val outputMediaFormat = decoder.outputFormat
+                            val outputFormat = outputMediaFormat.toString()
                             if (outputFormat != lastLoggedOutputFormat) {
-                                Log.d(TAG, "Output format changed: $outputFormat")
+                                val colorStandard = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                                    outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+                                } else null
+                                val colorTransfer = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                                    outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                                } else null
+                                val colorRange = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                                    outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE)
+                                } else null
+                                val isWideGamut = colorStandard == MediaFormat.COLOR_STANDARD_BT2020
+                                val isHdr = colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+                                    colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
+                                Log.d(
+                                    TAG,
+                                    "Output format changed: color-standard=${colorStandard ?: "unset"} " +
+                                        "transfer=${colorTransfer ?: "unset"} range=${colorRange ?: "unset"} " +
+                                        "android-wide-gamut=$isWideGamut hdr=$isHdr"
+                                )
                                 lastLoggedOutputFormat = outputFormat
                             }
                         }
@@ -338,10 +380,12 @@ class VideoDecoder {
                         lastStatsTime = now
                     }
                 } catch (e: MediaCodec.CodecException) {
+                    if (!isActive || !isStarted || codec !== decoder) break
                     Log.e(TAG, "Codec error in drain loop", e)
                     if (!e.isRecoverable) { resetCodec(); break }
                 } catch (e: Exception) {
-                    if (isActive) Log.e(TAG, "Drain loop error", e)
+                    if (!isActive || !isStarted || codec !== decoder) break
+                    Log.e(TAG, "Drain loop error", e)
                 }
             }
         }
@@ -350,9 +394,10 @@ class VideoDecoder {
     private fun feedDataToDecoder(decoder: MediaCodec, data: ByteArray, ptsUs: Long) {
         var inputIndex: Int
         do {
+            if (!isStarted || codec !== decoder) return
             inputIndex = decoder.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
-            if (inputIndex < 0 && !isStarted) return
-        } while (inputIndex < 0)
+        } while (inputIndex < 0 && isStarted && codec === decoder)
+        if (!isStarted || codec !== decoder) return
         if (inputIndex >= 0) {
             val inputBuffer = decoder.getInputBuffer(inputIndex) ?: return
             inputBuffer.clear()
@@ -399,6 +444,9 @@ class VideoDecoder {
     fun stop() {
         isStarted = false
         isConfigured = false
+        activeCodecFps = null
+        val decoder = codec
+        codec = null
         decoderJob?.cancel()
         decoderJob = null
         drainJob?.cancel()
@@ -407,12 +455,11 @@ class VideoDecoder {
         synchronized(feedTimesLock) { feedTimesNs.clear() }
 
         try {
-            codec?.stop()
-            codec?.release()
+            decoder?.stop()
+            decoder?.release()
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping codec", e)
         }
-        codec = null
         lastRenderNs = 0
     }
 

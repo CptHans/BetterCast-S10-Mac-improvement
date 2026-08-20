@@ -14,6 +14,7 @@
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 
 #import "CGVirtualDisplay.h"
 #import "CGVirtualDisplayDescriptor.h"
@@ -22,7 +23,28 @@
 
 #import "VirtualDisplay.h"
 
-id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, int refreshRate, NSString *name, unsigned int serialNum) {
+typedef CGError (*SLSSetDisplayColorSpaceFunction)(CGDirectDisplayID, CGColorSpaceRef);
+
+static void setDisplayP3ColorSpace(CGDirectDisplayID displayID) {
+    void *skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+                            RTLD_LAZY | RTLD_LOCAL);
+    if (!skyLight)
+        return;
+
+    SLSSetDisplayColorSpaceFunction setColorSpace =
+        dlsym(skyLight, "SLSSetDisplayColorSpace");
+    CGColorSpaceRef displayP3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+    if (setColorSpace && displayP3)
+        setColorSpace(displayID, displayP3);
+
+    if (displayP3)
+        CFRelease(displayP3);
+    dlclose(skyLight);
+}
+
+id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, int refreshRate,
+                        NSString *name, unsigned int serialNum, BOOL wideColorGamut,
+                        BOOL hdrEnabled) {
 
     CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
     settings.hiDPI = hiDPI;
@@ -48,13 +70,35 @@ id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, int refreshR
 
     CGVirtualDisplay *display = [[CGVirtualDisplay alloc] initWithDescriptor:descriptor];
 
-    CGVirtualDisplayMode *mode = [[CGVirtualDisplayMode alloc] initWithWidth:width
-                                                                       height:height
-                                                                  refreshRate:refreshRate];
+    CGVirtualDisplayMode *mode;
+    if (hdrEnabled) {
+        // Private mode 1 enables macOS's 16-bit HDR compositor path.
+        mode = [[CGVirtualDisplayMode alloc] initWithWidth:width
+                                                   height:height
+                                              refreshRate:refreshRate
+                                         transferFunction:1];
+    } else {
+        mode = [[CGVirtualDisplayMode alloc] initWithWidth:width
+                                                   height:height
+                                              refreshRate:refreshRate];
+    }
     settings.modes = @[mode];
 
     if (![display applySettings:settings])
         return nil;
+
+    if (wideColorGamut || hdrEnabled) {
+        setDisplayP3ColorSpace(display.displayID);
+        CGDirectDisplayID displayID = display.displayID;
+        CGVirtualDisplay *retainedDisplay = display;
+        for (int retry = 1; retry <= 2; retry++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, retry * NSEC_PER_SEC),
+                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+                if (retainedDisplay.displayID == displayID)
+                    setDisplayP3ColorSpace(displayID);
+            });
+        }
+    }
 
     return display;
 }

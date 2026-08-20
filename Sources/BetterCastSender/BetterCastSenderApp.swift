@@ -487,6 +487,9 @@ struct OnboardingView: View {
             isGranted: screenRecordingGranted,
             actionTitle: "Open Screen Recording Settings",
             action: {
+                if !CGPreflightScreenCaptureAccess() {
+                    _ = CGRequestScreenCaptureAccess()
+                }
                 // macOS 13+ deep link
                 if let url = URL(string: "x-apple.systempreferences:com.apple.PrivacySecurity.extension?Privacy_ScreenCapture") {
                     NSWorkspace.shared.open(url)
@@ -772,6 +775,7 @@ struct SidebarView: View {
             // Manual Connect
             Section("Connect") {
                 ManualConnectRow(client: client)
+                ADBConnectRow(client: client)
             }
 
             // Receive mode
@@ -1125,12 +1129,23 @@ struct DetailPanelView: View {
                             Text(depth.label).tag(depth)
                         }
                     }
+                    .disabled(client.hdrEnabled)
                     InfoTip(text: "10-bit reduces gradient banding and requires HEVC Main10 receiver support.")
                 }
 
                 HStack {
+                    Toggle("Wide Color Gamut", isOn: $client.wideColorGamut)
+                    InfoTip(text: "Preserves P3 and other wide-gamut colors using an SDR BT.2020 stream. Requires a compatible receiver; 10-bit is recommended.")
+                }
+
+                HStack {
+                    Toggle("HDR", isOn: $client.hdrEnabled)
+                    InfoTip(text: "Uses canonical BT.2020 PQ HDR. Requires macOS 15+, Apple Silicon, and a compatible HDR receiver. Main10 is required and selected automatically.")
+                }
+
+                HStack {
                     Toggle("Retina (HiDPI)", isOn: $client.isRetina)
-                        .disabled(!client.useVirtualDisplay)
+                    .disabled(!client.useVirtualDisplay)
                     InfoTip(text: "Doubles pixel density. Sharper text but uses more bandwidth.")
                 }
 
@@ -1151,6 +1166,38 @@ struct DetailPanelView: View {
                 }
             } header: {
                 Text("Display")
+            }
+
+            Section {
+                HStack {
+                    Toggle("Experimental Speed", isOn: $client.experimentalSpeedEnabled)
+                    InfoTip(text: "Experimental capture and encoding optimizations. Changes briefly restart active capture.")
+                }
+
+                if client.experimentalSpeedEnabled {
+                    HStack {
+                        Toggle("NV12 Capture", isOn: $client.experimentalNV12Capture)
+                            .disabled(client.selectedBitDepth == .tenBit)
+                        InfoTip(text: "Uses NV12 instead of BGRA for 8-bit capture only. Disabled for 10-bit capture.")
+                    }
+
+                    HStack {
+                        Toggle("VideoToolbox Speed Over Quality", isOn: $client.experimentalSpeedOverQuality)
+                        InfoTip(text: "Asks VideoToolbox to prioritize encoding speed over image quality.")
+                    }
+
+                    HStack {
+                        Toggle("Dedicated Serial Capture Queue", isOn: $client.experimentalDedicatedCaptureQueue)
+                        InfoTip(text: "Serializes screen delivery on an independent user-initiated queue for more predictable ordering.")
+                    }
+
+                    HStack {
+                        Toggle("Reduced Per-Frame Data Copies", isOn: $client.experimentalReducedDataCopies)
+                        InfoTip(text: "Uses a direct AVCC extraction path while preserving the Android packet format.")
+                    }
+                }
+            } header: {
+                Text("Experimental Speed")
             }
 
             Section("Connection") {
@@ -1915,7 +1962,18 @@ struct DeviceDetailView: View {
                             Text(depth.label).tag(depth)
                         }
                     }
+                    .disabled(client.hdrEnabled)
                     InfoTip(text: "10-bit reduces gradient banding and requires HEVC Main10 receiver support.")
+                }
+
+                HStack {
+                    Toggle("Wide Color Gamut", isOn: $client.wideColorGamut)
+                    InfoTip(text: "Preserves P3 and other wide-gamut colors using an SDR BT.2020 stream. Requires a compatible receiver; 10-bit is recommended.")
+                }
+
+                HStack {
+                    Toggle("HDR", isOn: $client.hdrEnabled)
+                    InfoTip(text: "Uses canonical BT.2020 PQ HDR. Requires macOS 15+, Apple Silicon, and a compatible HDR receiver. Main10 is required and selected automatically.")
                 }
 
                 HStack {
@@ -2119,7 +2177,18 @@ struct DiscoveredDeviceView: View {
                             Text(depth.label).tag(depth)
                         }
                     }
+                    .disabled(client.hdrEnabled)
                     InfoTip(text: "10-bit reduces gradient banding and requires HEVC Main10 receiver support.")
+                }
+
+                HStack {
+                    Toggle("Wide Color Gamut", isOn: $client.wideColorGamut)
+                    InfoTip(text: "Preserves P3 and other wide-gamut colors using an SDR BT.2020 stream. Requires a compatible receiver; 10-bit is recommended.")
+                }
+
+                HStack {
+                    Toggle("HDR", isOn: $client.hdrEnabled)
+                    InfoTip(text: "Uses canonical BT.2020 PQ HDR. Requires macOS 15+, Apple Silicon, and a compatible HDR receiver. Main10 is required and selected automatically.")
                 }
 
                 HStack {
@@ -2271,26 +2340,27 @@ enum NetworkInterfacePreference: String, CaseIterable, Identifiable {
 }
 
 // Per-connection pipeline: each device gets its own virtual display, screen capture, and encoder
-struct ConnectionPipeline {
+final class ConnectionPipeline {
     let id: UUID
     let connection: NWConnection
     let service: DiscoveredService
-    var lastHeartbeat: Date
+    private let lock = NSLock()
+    private var _lastHeartbeat: Date
 
     // Per-connection components (isolated pipeline)
-    var virtualDisplayManager: VirtualDisplayManager?
-    var screenRecorder: ScreenRecorder?
-    var videoEncoder: VideoEncoder?
-    var audioEncoder: AudioEncoder?
+    private var _virtualDisplayManager: VirtualDisplayManager?
+    private var _screenRecorder: ScreenRecorder?
+    private var _videoEncoder: VideoEncoder?
+    private var _audioEncoder: AudioEncoder?
 
     // Adaptive: P2P (AWDL) connections get full quality; infrastructure gets throttled
     var isP2P: Bool = false
     // Loopback connections (ADB tunnel via lo0) — high bandwidth, skip backpressure
     var isLoopback: Bool = false
     // TCP backpressure: skip frames while a send is still in flight
-    var sendInProgress: Bool = false
+    private var _sendInProgress: Bool = false
     // Time-based send pacing for WiFi ADB (prevents kernel buffer bloat)
-    var lastSendTimeNs: UInt64 = 0
+    private var _lastSendTimeNs: UInt64 = 0
     // WiFi ADB vs USB ADB — WiFi has much less bandwidth, needs throttling
     var isWiFiADB: Bool = false
     // ADB/localhost connections always use TCP framing regardless of global protocol setting
@@ -2298,13 +2368,93 @@ struct ConnectionPipeline {
     // iOS/Mac Swift receivers don't strip the type byte — send raw payloads for them
     var supportsTypeByte: Bool = true
     // Receiver-reported screen dimensions (pixels) — used to match aspect ratio
-    var reportedScreenWidth: Int? = nil
-    var reportedScreenHeight: Int? = nil
+    private var _reportedScreenWidth: Int? = nil
+    private var _reportedScreenHeight: Int? = nil
+
+    var lastHeartbeat: Date { get { lock.withLock { _lastHeartbeat } } set { lock.withLock { _lastHeartbeat = newValue } } }
+    var virtualDisplayManager: VirtualDisplayManager? { get { lock.withLock { _virtualDisplayManager } } set { lock.withLock { _virtualDisplayManager = newValue } } }
+    var screenRecorder: ScreenRecorder? { get { lock.withLock { _screenRecorder } } set { lock.withLock { _screenRecorder = newValue } } }
+    var videoEncoder: VideoEncoder? { get { lock.withLock { _videoEncoder } } set { lock.withLock { _videoEncoder = newValue } } }
+    var audioEncoder: AudioEncoder? { get { lock.withLock { _audioEncoder } } set { lock.withLock { _audioEncoder = newValue } } }
+    var sendInProgress: Bool { get { lock.withLock { _sendInProgress } } set { lock.withLock { _sendInProgress = newValue } } }
+    var lastSendTimeNs: UInt64 { get { lock.withLock { _lastSendTimeNs } } set { lock.withLock { _lastSendTimeNs = newValue } } }
+    var reportedScreenWidth: Int? { get { lock.withLock { _reportedScreenWidth } } set { lock.withLock { _reportedScreenWidth = newValue } } }
+    var reportedScreenHeight: Int? { get { lock.withLock { _reportedScreenHeight } } set { lock.withLock { _reportedScreenHeight = newValue } } }
+
+    init(id: UUID, connection: NWConnection, service: DiscoveredService, lastHeartbeat: Date) {
+        self.id = id
+        self.connection = connection
+        self.service = service
+        self._lastHeartbeat = lastHeartbeat
+    }
+
+    func matchesVideoEncoder(_ encoder: VideoEncoder) -> Bool {
+        lock.withLock { _videoEncoder === encoder }
+    }
+
+    func matchesAudioEncoder(_ encoder: AudioEncoder) -> Bool {
+        lock.withLock { _audioEncoder === encoder }
+    }
+
+    func detachComponents() -> (ScreenRecorder?, VirtualDisplayManager?, VideoEncoder?, AudioEncoder?) {
+        lock.withLock {
+            let result = (_screenRecorder, _virtualDisplayManager, _videoEncoder, _audioEncoder)
+            _screenRecorder = nil
+            _virtualDisplayManager = nil
+            _videoEncoder = nil
+            _audioEncoder = nil
+            return result
+        }
+    }
+}
+
+private extension NSLock {
+    func withLock<T>(_ body: () -> T) -> T {
+        lock(); defer { unlock() }
+        return body()
+    }
 }
 
 class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegate {
     private var browser: NWBrowser?
+    private let pipelinesLock = NSLock()
     private var pipelines: [UUID: ConnectionPipeline] = [:]
+
+    private func pipeline(for id: UUID) -> ConnectionPipeline? {
+        pipelinesLock.withLock { pipelines[id] }
+    }
+
+    private func pipelineValues() -> [ConnectionPipeline] {
+        pipelinesLock.withLock { Array(pipelines.values) }
+    }
+
+    private func pipelineIDs() -> [UUID] {
+        pipelinesLock.withLock { Array(pipelines.keys) }
+    }
+
+    private func pipelineCount() -> Int {
+        pipelinesLock.withLock { pipelines.count }
+    }
+
+    private func insertPipeline(_ pipeline: ConnectionPipeline) {
+        pipelinesLock.withLock { pipelines[pipeline.id] = pipeline }
+    }
+
+    private func removePipeline(_ id: UUID) -> ConnectionPipeline? {
+        pipelinesLock.withLock { pipelines.removeValue(forKey: id) }
+    }
+
+    private func removeAllPipelines() -> [ConnectionPipeline] {
+        pipelinesLock.withLock {
+            let result = Array(pipelines.values)
+            pipelines.removeAll()
+            return result
+        }
+    }
+
+    private func isCurrentPipeline(_ candidate: ConnectionPipeline, for id: UUID) -> Bool {
+        pipeline(for: id) === candidate
+    }
 
     @Published var status: String = "Idle"
     @Published var foundServices: [DiscoveredService] = []
@@ -2341,6 +2491,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     // Transfer Stats
     @Published var transferRate: String = "0 Mbps"
     private var bytesSentWindow: Int = 0
+    private let transferStatsLock = NSLock()
     private var lastStatsTime: Date = Date()
     @Published var capturedFPS: String = "0.0 FPS"
     @Published var encodedFPS: String = "0.0 FPS"
@@ -2352,6 +2503,69 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     @Published var isRetina: Bool = true
     private static let frameRateKey = "optimized.setting.fps"
     private static let bitDepthKey = "optimized.setting.bitDepth"
+    private static let wideColorGamutKey = "optimized.setting.wideColorGamut"
+    private static let hdrKey = "optimized.setting.hdr"
+    private static let experimentalSpeedKey = "optimized.setting.experimentalSpeed"
+    private static let experimentalNV12Key = "optimized.setting.experimentalSpeed.nv12Capture"
+    private static let experimentalSpeedOverQualityKey = "optimized.setting.experimentalSpeed.videoToolboxSpeedOverQuality"
+    private static let experimentalDedicatedQueueKey = "optimized.setting.experimentalSpeed.dedicatedSerialCaptureQueue"
+    private static let experimentalReducedCopiesKey = "optimized.setting.experimentalSpeed.reducedPerFrameDataCopies"
+
+    @Published var experimentalSpeedEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(experimentalSpeedEnabled, forKey: Self.experimentalSpeedKey)
+            experimentalSettingDidChange()
+        }
+    }
+
+    @Published var experimentalNV12Capture: Bool = false {
+        didSet {
+            UserDefaults.standard.set(experimentalNV12Capture, forKey: Self.experimentalNV12Key)
+            experimentalSettingDidChange()
+        }
+    }
+
+    @Published var experimentalSpeedOverQuality: Bool = false {
+        didSet {
+            UserDefaults.standard.set(experimentalSpeedOverQuality, forKey: Self.experimentalSpeedOverQualityKey)
+            experimentalSettingDidChange()
+        }
+    }
+
+    @Published var experimentalDedicatedCaptureQueue: Bool = false {
+        didSet {
+            UserDefaults.standard.set(experimentalDedicatedCaptureQueue, forKey: Self.experimentalDedicatedQueueKey)
+            experimentalSettingDidChange()
+        }
+    }
+
+    @Published var experimentalReducedDataCopies: Bool = false {
+        didSet {
+            UserDefaults.standard.set(experimentalReducedDataCopies, forKey: Self.experimentalReducedCopiesKey)
+            experimentalSettingDidChange()
+        }
+    }
+
+    var effectiveNV12Capture: Bool {
+        experimentalSpeedEnabled && experimentalNV12Capture && selectedBitDepth == .eightBit
+    }
+
+    var effectiveSpeedOverQuality: Bool {
+        experimentalSpeedEnabled && experimentalSpeedOverQuality
+    }
+
+    var effectiveDedicatedCaptureQueue: Bool {
+        experimentalSpeedEnabled && experimentalDedicatedCaptureQueue
+    }
+
+    var effectiveReducedDataCopies: Bool {
+        experimentalSpeedEnabled && experimentalReducedDataCopies
+    }
+
+    private func experimentalSettingDidChange() {
+        guard pipelineCount() > 0 else { return }
+        updateStreamResolution()
+    }
 
     private static func normalizedFrameRate(_ value: Int) -> Int {
         value == 60 || value == 120 ? value : 120
@@ -2383,6 +2597,21 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
     }
 
+    @Published var wideColorGamut: Bool = false {
+        didSet {
+            UserDefaults.standard.set(wideColorGamut, forKey: Self.wideColorGamutKey)
+        }
+    }
+
+    @Published var hdrEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(hdrEnabled, forKey: Self.hdrKey)
+            if hdrEnabled && selectedBitDepth != .tenBit {
+                selectedBitDepth = .tenBit
+            }
+        }
+    }
+
     @Published var connectionType: String = "TCP" {
         didSet {
             // Restart browsing if type changes
@@ -2403,7 +2632,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     @Published var manualHost: String = "127.0.0.1"
     @Published var manualPort: String = "51820"
 
-    var isConnected: Bool { !pipelines.isEmpty }
+    var isConnected: Bool { pipelineCount() > 0 }
 
 
     func startBrowsing() {
@@ -2505,6 +2734,24 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         let persistedBitDepth = (UserDefaults.standard.object(forKey: Self.bitDepthKey) as? NSNumber)?.intValue ?? ColorDepth.tenBit.rawValue
         selectedBitDepth = Self.normalizedColorDepth(persistedBitDepth)
         UserDefaults.standard.set(selectedBitDepth.rawValue, forKey: Self.bitDepthKey)
+        wideColorGamut = UserDefaults.standard.bool(forKey: Self.wideColorGamutKey)
+        UserDefaults.standard.set(wideColorGamut, forKey: Self.wideColorGamutKey)
+        hdrEnabled = UserDefaults.standard.bool(forKey: Self.hdrKey)
+        UserDefaults.standard.set(hdrEnabled, forKey: Self.hdrKey)
+        if hdrEnabled && selectedBitDepth != .tenBit {
+            selectedBitDepth = .tenBit
+            UserDefaults.standard.set(selectedBitDepth.rawValue, forKey: Self.bitDepthKey)
+        }
+        experimentalSpeedEnabled = UserDefaults.standard.bool(forKey: Self.experimentalSpeedKey)
+        experimentalNV12Capture = UserDefaults.standard.bool(forKey: Self.experimentalNV12Key)
+        experimentalSpeedOverQuality = UserDefaults.standard.bool(forKey: Self.experimentalSpeedOverQualityKey)
+        experimentalDedicatedCaptureQueue = UserDefaults.standard.bool(forKey: Self.experimentalDedicatedQueueKey)
+        experimentalReducedDataCopies = UserDefaults.standard.bool(forKey: Self.experimentalReducedCopiesKey)
+        UserDefaults.standard.set(experimentalSpeedEnabled, forKey: Self.experimentalSpeedKey)
+        UserDefaults.standard.set(experimentalNV12Capture, forKey: Self.experimentalNV12Key)
+        UserDefaults.standard.set(experimentalSpeedOverQuality, forKey: Self.experimentalSpeedOverQualityKey)
+        UserDefaults.standard.set(experimentalDedicatedCaptureQueue, forKey: Self.experimentalDedicatedQueueKey)
+        UserDefaults.standard.set(experimentalReducedDataCopies, forKey: Self.experimentalReducedCopiesKey)
         
         // We can't monitor recursively in init easily, but we can start it.
         interfaceMonitor.pathUpdateHandler = { [weak self] path in
@@ -2610,7 +2857,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
         connectingServiceNames.insert(service.name)
 
-        let deviceCount = pipelines.count + 1
+        let deviceCount = pipelineCount() + 1
         self.status = "Connecting to \(service.name) (Device #\(deviceCount))..."
 
         // Smart routing: Apple receivers (iOS/Mac) get P2P/AWDL, others get infrastructure
@@ -2682,7 +2929,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         let timeoutWork = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             // Only retry if still not connected (no pipeline created yet)
-            if self.pipelines[connectionId] == nil && !connectionTimedOut {
+            if self.pipeline(for: connectionId) == nil && !connectionTimedOut {
                 connectionTimedOut = true
                 self.connectingServiceNames.remove(service.name)
                 LogManager.shared.log("Sender: Connection to \(service.name) timed out — retrying via infrastructure")
@@ -2727,7 +2974,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                     }
 
                     // Create pipeline for this connection
-                    var pipeline = ConnectionPipeline(
+                    let pipeline = ConnectionPipeline(
                         id: connectionId,
                         connection: connection,
                         service: service,
@@ -2743,11 +2990,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                     let isLegacyReceiver = nameLower.hasPrefix("bettercast receiver")
                         && !nameLower.contains("android") && !nameLower.contains("windows") && !nameLower.contains("linux")
                     pipeline.supportsTypeByte = !isLegacyReceiver
-                    self?.pipelines[connectionId] = pipeline
+                    self?.insertPipeline(pipeline)
                     self?.connectedServices.append(service)
                     self?.updateConnectedDisplays()
 
-                    let count = self?.pipelines.count ?? 0
+                    let count = self?.pipelineCount() ?? 0
                     self?.status = "Connected to \(count) device(s)"
                     LogManager.shared.log("Sender: Connected to \(service.name) (Total: \(count), P2P: \(isP2P), typeByte: \(pipeline.supportsTypeByte))")
 
@@ -2767,7 +3014,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                     LogManager.shared.log("Sender: Connection to \(service.name) failed: \(error)")
                     self?.removeConnection(connectionId)
 
-                    let remaining = self?.pipelines.count ?? 0
+                    let remaining = self?.pipelineCount() ?? 0
                     if remaining == 0 {
                         self?.status = "All connections failed"
                     } else {
@@ -2931,8 +3178,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                     self.adbStatus = "Setting up wireless tunnel..."
                     let adbNames = ["Android (USB)", "Android (WiFi ADB)", "localhost:51820"]
                     for name in adbNames {
-                        if let entry = self.pipelines.first(where: { $0.value.service.name == name }) {
-                            self.removeConnection(entry.key)
+                        if let entry = self.pipelineValues().first(where: { $0.service.name == name }) {
+                            self.removeConnection(entry.id)
                             LogManager.shared.log("ADB Wireless: Disconnected existing '\(name)'")
                         }
                     }
@@ -2992,8 +3239,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 self.adbStatus = "Switching to wireless — disconnecting USB..."
                 let adbNames = ["Android (USB)", "Android (WiFi ADB)", "localhost:51820"]
                 for name in adbNames {
-                    if let entry = self.pipelines.first(where: { $0.value.service.name == name }) {
-                        self.removeConnection(entry.key)
+                    if let entry = self.pipelineValues().first(where: { $0.service.name == name }) {
+                        self.removeConnection(entry.id)
                         LogManager.shared.log("ADB Wireless: Disconnected existing '\(name)' before switching")
                     }
                 }
@@ -3125,7 +3372,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // Mark as connecting to prevent auto-connect races during retry
         connectingServiceNames.insert(service.name)
 
-        let deviceCount = pipelines.count + 1
+        let deviceCount = pipelineCount() + 1
         self.status = "Connecting to \(service.name) (Device #\(deviceCount))..."
 
         let connection = NWConnection(to: service.endpoint, using: parameters)
@@ -3155,7 +3402,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                         }
                     }
 
-                    var pipeline = ConnectionPipeline(
+                    let pipeline = ConnectionPipeline(
                         id: connectionId,
                         connection: connection,
                         service: service,
@@ -3174,11 +3421,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                     let isLegacyReceiver = nameLower.hasPrefix("bettercast receiver")
                         && !nameLower.contains("android") && !nameLower.contains("windows") && !nameLower.contains("linux")
                     pipeline.supportsTypeByte = !isLegacyReceiver
-                    self?.pipelines[connectionId] = pipeline
+                    self?.insertPipeline(pipeline)
                     self?.connectedServices.append(service)
                     self?.updateConnectedDisplays()
 
-                    let count = self?.pipelines.count ?? 0
+                    let count = self?.pipelineCount() ?? 0
                     self?.status = "Connected to \(count) device(s)"
                     LogManager.shared.log("Sender: Connected to \(service.name) (Total: \(count), P2P: \(isP2P), typeByte: \(pipeline.supportsTypeByte))")
 
@@ -3195,7 +3442,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                     self?.connectingServiceNames.remove(service.name)
                     self?.removeConnection(connectionId)
 
-                    let remaining = self?.pipelines.count ?? 0
+                    let remaining = self?.pipelineCount() ?? 0
                     if remaining == 0 {
                         self?.status = "All connections failed"
                     } else {
@@ -3214,9 +3461,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
     // MARK: - App Controls
     func checkScreenRecordingPermission() {
-        // Trigger generic check.
-        // For macOS 11+, requesting CGWindowList or SCShareableContent triggers the prompt if mostly bundled correctly.
-        // We use SCShareableContent.current asynchronously to trigger it without blocking main thread hard.
+        guard CGPreflightScreenCaptureAccess() else {
+            LogManager.shared.log("Permission Check: Screen Recording permission is missing; not prompting automatically.")
+            return
+        }
+
         Task {
             do {
                 _ = try await SCShareableContent.current
@@ -3235,6 +3484,10 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
 
     func openPrivacySettings() {
+        if !CGPreflightScreenCaptureAccess() {
+            _ = CGRequestScreenCaptureAccess()
+        }
+
         // macOS 13+ Deep Link
         if let url = URL(string: "x-apple.systempreferences:com.apple.PrivacySecurity.extension?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
@@ -3302,18 +3555,15 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
     
     func restartApp() {
-        let url = URL(fileURLWithPath: Bundle.main.bundlePath)
-        let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = true
-        
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
-            if error == nil {
-                DispatchQueue.main.async {
-                    NSApplication.shared.terminate(nil)
-                }
-            } else {
-                LogManager.shared.log("Sender: Failed to restart - \(error?.localizedDescription ?? "")")
-            }
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", "sleep 1; open \"$1\"", "bettercast-restart", Bundle.main.bundlePath]
+
+        do {
+            try helper.run()
+            NSApplication.shared.terminate(nil)
+        } catch {
+            LogManager.shared.log("Sender: Failed to launch restart helper - \(error)")
         }
     }
     
@@ -3335,19 +3585,18 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         LogManager.shared.log("Sender: Updating Resolution dynamically for all pipelines...")
 
         // 1. Stop all pipeline components
-        for (id, pipeline) in pipelines {
-            pipeline.screenRecorder?.stopCapture()
-            pipeline.virtualDisplayManager?.destroyDisplay()
+        for pipeline in pipelineValues() {
+            let id = pipeline.id
+            let components = pipeline.detachComponents()
+            components.0?.stopCapture()
+            components.1?.destroyDisplay()
             InputHandler.shared.removeDisplayBounds(for: id)
-            pipelines[id]?.screenRecorder = nil
-            pipelines[id]?.videoEncoder = nil
-            pipelines[id]?.virtualDisplayManager = nil
         }
 
         // 2. Restart all pipelines with new settings
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
-            for id in self.pipelines.keys {
+            for id in self.pipelineIDs() {
                 self.startPipeline(for: id)
             }
         }
@@ -3357,11 +3606,12 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         heartbeatTimer?.invalidate()
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            if !self.pipelines.isEmpty {
+            if self.pipelineCount() > 0 {
                 let now = Date()
                 var disconnectedIds: [UUID] = []
 
-                for (id, pipeline) in self.pipelines {
+                for pipeline in self.pipelineValues() {
+                    let id = pipeline.id
                     let interval = now.timeIntervalSince(pipeline.lastHeartbeat)
                     if interval > 15.0 {
                         LogManager.shared.log("Sender: Connection to \(pipeline.service.name) timed out (No Heartbeat for 15s)")
@@ -3377,18 +3627,17 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
     
     func removeConnection(_ connectionId: UUID) {
-        guard let pipeline = pipelines[connectionId] else { return }
+        guard let pipeline = removePipeline(connectionId) else { return }
 
         // Tear down this connection's pipeline
-        pipeline.screenRecorder?.stopCapture()
-        pipeline.virtualDisplayManager?.destroyDisplay()
+        let components = pipeline.detachComponents()
+        components.0?.stopCapture()
+        components.1?.destroyDisplay()
         pipeline.connection.cancel()
         InputHandler.shared.removeDisplayBounds(for: connectionId)
-
-        pipelines.removeValue(forKey: connectionId)
         connectedServices.removeAll { $0.name == pipeline.service.name }
 
-        let remaining = pipelines.count
+        let remaining = pipelineCount()
         LogManager.shared.log("Sender: Disconnected from \(pipeline.service.name). Remaining: \(remaining)")
 
         if remaining == 0 {
@@ -3401,13 +3650,14 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
 
     func disconnect() {
-        for (id, pipeline) in pipelines {
-            pipeline.screenRecorder?.stopCapture()
-            pipeline.virtualDisplayManager?.destroyDisplay()
+        for pipeline in removeAllPipelines() {
+            let id = pipeline.id
+            let components = pipeline.detachComponents()
+            components.0?.stopCapture()
+            components.1?.destroyDisplay()
             pipeline.connection.cancel()
             InputHandler.shared.removeDisplayBounds(for: id)
         }
-        pipelines.removeAll()
         connectedServices.removeAll()
         connectedDisplays.removeAll()
         status = "Disconnected"
@@ -3415,8 +3665,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
 
     func disconnectService(_ service: DiscoveredService) {
-        if let entry = pipelines.first(where: { $0.value.service.name == service.name }) {
-            removeConnection(entry.key)
+        if let entry = pipelineValues().first(where: { $0.service.name == service.name }) {
+            removeConnection(entry.id)
         }
     }
 
@@ -3433,7 +3683,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
 
     func updateConnectedDisplays() {
-        connectedDisplays = pipelines.map { (id, pipeline) in
+        connectedDisplays = pipelineValues().map { pipeline in
+            let id = pipeline.id
             let bounds = InputHandler.shared.getDisplayBounds(for: id)
             let res = bounds.width > 0 ? "\(Int(bounds.width))x\(Int(bounds.height))" : "Initializing..."
             return ConnectedDisplayInfo(
@@ -3451,10 +3702,12 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // Simple timer to update transfer rate UI
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
             guard let self = self else { timer.invalidate(); return }
-            if self.pipelines.isEmpty { timer.invalidate(); return }
+            if self.pipelineCount() == 0 { timer.invalidate(); return }
             
+            self.transferStatsLock.lock()
             let bytes = self.bytesSentWindow
             self.bytesSentWindow = 0
+            self.transferStatsLock.unlock()
             
             let mbps = Double(bytes * 8) / 1_000_000.0
             self.transferRate = String(format: "%.1f Mbps", mbps)
@@ -3468,7 +3721,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
     
     private func receive(on connection: NWConnection, connectionId: UUID) {
-        let useTCP = (pipelines[connectionId]?.forceTCP == true) || connectionType != "UDP"
+        let useTCP = (pipeline(for: connectionId)?.forceTCP == true) || connectionType != "UDP"
         if useTCP {
              receiveTCP(on: connection, connectionId: connectionId)
          } else {
@@ -3478,7 +3731,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     
     private func receiveTCP(on connection: NWConnection, connectionId: UUID) {
         // Don't schedule receives on dead connections
-        guard pipelines[connectionId] != nil else { return }
+        guard let pipeline = pipeline(for: connectionId), pipeline.connection === connection else { return }
 
         connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] content, contentContext, isComplete, error in
             if let error = error {
@@ -3498,35 +3751,38 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 let bodyLength = Int(length)
 
                 connection.receive(minimumIncompleteLength: bodyLength, maximumLength: bodyLength) { body, bodyContext, isComplete, error in
-                    // All pipelines access must happen on main thread to avoid dictionary races
                     DispatchQueue.main.async {
+                        guard let self = self, self.isCurrentPipeline(pipeline, for: connectionId) else { return }
                         // Update heartbeat
-                        self?.pipelines[connectionId]?.lastHeartbeat = Date()
+                        pipeline.lastHeartbeat = Date()
 
                         if let body = body {
                             if let event = try? JSONDecoder().decode(InputEvent.self, from: body) {
                                 if event.type == .command && event.keyCode == 888 {
                                     // Heartbeat - ignore
                                 } else if event.type == .command && event.keyCode == 999 {
-                                    self?.pipelines[connectionId]?.videoEncoder?.forceKeyframe()
+                                    if let encoder = pipeline.videoEncoder { encoder.forceKeyframe() }
                                 } else if event.type == .command && event.keyCode == 777 {
                                     // Screen info from receiver: deltaX=width, deltaY=height (pixels)
-                                    self?.handleScreenInfo(for: connectionId, width: Int(event.deltaX), height: Int(event.deltaY))
-                                } else if self?.isDuplicateEvent(event.eventId) == false {
+                                    self.handleScreenInfo(for: connectionId, width: Int(event.deltaX), height: Int(event.deltaY))
+                                } else if self.isDuplicateEvent(event.eventId) == false {
                                     InputHandler.shared.handle(event: event, for: connectionId)
                                 }
                             }
                         }
                     }
-                    self?.receiveTCP(on: connection, connectionId: connectionId)
+                    guard let self = self, self.isCurrentPipeline(pipeline, for: connectionId) else { return }
+                    self.receiveTCP(on: connection, connectionId: connectionId)
                 }
             } else {
-                self?.receiveTCP(on: connection, connectionId: connectionId)
+                guard let self = self, self.isCurrentPipeline(pipeline, for: connectionId) else { return }
+                self.receiveTCP(on: connection, connectionId: connectionId)
             }
         }
     }
 
     private func receiveUDP(on connection: NWConnection, connectionId: UUID) {
+        guard let pipeline = pipeline(for: connectionId), pipeline.connection === connection else { return }
         connection.receiveMessage { [weak self] content, contentContext, isComplete, error in
             if let error = error {
                 LogManager.shared.log("Sender: Receive UDP error \(error)")
@@ -3543,9 +3799,9 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 return
             }
 
-            // All pipelines access must happen on main thread to avoid dictionary races
             DispatchQueue.main.async {
-                self?.pipelines[connectionId]?.lastHeartbeat = Date()
+                guard let self = self, let pipeline = self.pipeline(for: connectionId), pipeline.connection === connection else { return }
+                pipeline.lastHeartbeat = Date()
 
                 if let content = content {
                     if content.count > 4 {
@@ -3554,17 +3810,18 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                             if event.type == .command && event.keyCode == 888 {
                                 // Heartbeat - ignore
                             } else if event.type == .command && event.keyCode == 999 {
-                                self?.pipelines[connectionId]?.videoEncoder?.forceKeyframe()
+                                if let encoder = pipeline.videoEncoder { encoder.forceKeyframe() }
                             } else if event.type == .command && event.keyCode == 777 {
-                                self?.handleScreenInfo(for: connectionId, width: Int(event.deltaX), height: Int(event.deltaY))
-                            } else if self?.isDuplicateEvent(event.eventId) == false {
+                                self.handleScreenInfo(for: connectionId, width: Int(event.deltaX), height: Int(event.deltaY))
+                            } else if self.isDuplicateEvent(event.eventId) == false {
                                 InputHandler.shared.handle(event: event, for: connectionId)
                             }
                         }
                     }
                 }
             }
-            self?.receiveUDP(on: connection, connectionId: connectionId)
+            guard let self = self, self.isCurrentPipeline(pipeline, for: connectionId) else { return }
+            self.receiveUDP(on: connection, connectionId: connectionId)
         }
     }
     
@@ -3572,7 +3829,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     // Receiver reports its native screen dimensions so we can match the aspect ratio
     private func handleScreenInfo(for connectionId: UUID, width: Int, height: Int) {
         guard width > 0 && height > 0 else { return }
-        guard let pipeline = pipelines[connectionId] else { return }
+        guard let pipeline = pipeline(for: connectionId) else { return }
 
         let serviceName = pipeline.service.name
 
@@ -3586,8 +3843,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // Skip if dimensions haven't changed
         if oldW == width && oldH == height { return }
 
-        pipelines[connectionId]?.reportedScreenWidth = width
-        pipelines[connectionId]?.reportedScreenHeight = height
+        pipeline.reportedScreenWidth = width
+        pipeline.reportedScreenHeight = height
         LogManager.shared.log("Sender: Screen info from \(serviceName): \(width)x\(height)")
 
         // Restart pipeline with new dimensions
@@ -3596,21 +3853,69 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
 
     private func stopPipeline(for connectionId: UUID) {
-        pipelines[connectionId]?.screenRecorder?.stopCapture()
-        pipelines[connectionId]?.screenRecorder = nil
-        pipelines[connectionId]?.videoEncoder = nil
-        pipelines[connectionId]?.audioEncoder = nil
-        if let dm = pipelines[connectionId]?.virtualDisplayManager {
-            dm.destroyDisplay()
-            pipelines[connectionId]?.virtualDisplayManager = nil
+        guard let pipeline = pipeline(for: connectionId) else { return }
+        let components = pipeline.detachComponents()
+        components.0?.stopCapture()
+        components.1?.destroyDisplay()
+    }
+
+    private func sendStreamFPSControl(_ fps: Int, to pipeline: ConnectionPipeline, useTCP: Bool) {
+        let isAndroidReceiver = pipeline.service.name.lowercased().contains("android") || pipeline.isLoopback
+        guard isAndroidReceiver else { return }
+
+        var controlPayload = Data([0x03])
+        var encodedFPS = UInt16(fps).bigEndian
+        controlPayload.append(Data(bytes: &encodedFPS, count: 2))
+
+        let packet: Data
+        if useTCP {
+            var lengthPrefix = UInt32(controlPayload.count).bigEndian
+            packet = Data(bytes: &lengthPrefix, count: 4) + controlPayload
+        } else {
+            transferStatsLock.lock()
+            udpFrameId &+= 1
+            let frameID = udpFrameId
+            transferStatsLock.unlock()
+
+            var frameIDBE = frameID.bigEndian
+            var chunkIDBE = UInt16(0).bigEndian
+            var totalChunksBE = UInt16(1).bigEndian
+            var header = Data(bytes: &frameIDBE, count: 4)
+            header.append(Data(bytes: &chunkIDBE, count: 2))
+            header.append(Data(bytes: &totalChunksBE, count: 2))
+            packet = header + controlPayload
         }
+
+        let transport = useTCP ? "TCP" : "UDP"
+        LogManager.shared.log("Sender: Sending stream FPS control to \(pipeline.service.name): \(fps) FPS via \(transport)")
+        pipeline.connection.send(content: packet, completion: .contentProcessed { error in
+            if let error = error {
+                LogManager.shared.log("Sender: Stream FPS control send error to \(pipeline.service.name): \(error)")
+            }
+        })
     }
 
     func startPipeline(for connectionId: UUID) {
-        guard pipelines[connectionId] != nil else { return }
+        guard let pipeline = pipeline(for: connectionId) else { return }
 
-        let serviceName = pipelines[connectionId]?.service.name ?? "unknown"
+        let serviceName = pipeline.service.name
         LogManager.shared.log("Sender: Starting pipeline for \(serviceName)...")
+
+        #if arch(arm64)
+        let hdrSupported: Bool
+        if #available(macOS 15.0, *) {
+            hdrSupported = true
+        } else {
+            hdrSupported = false
+        }
+        #else
+        let hdrSupported = false
+        #endif
+        let effectiveHDR = hdrEnabled && hdrSupported
+        if hdrEnabled && !effectiveHDR {
+            LogManager.shared.log("Sender: HDR requested for \(serviceName), but HDR requires macOS 15+ on an arm64 app slice; falling back to non-HDR capture")
+        }
+        let effectiveBitDepth: ColorDepth = effectiveHDR ? .tenBit : selectedBitDepth
 
         var targetDisplayID: CGDirectDisplayID? = nil
 
@@ -3621,8 +3926,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
             // Use receiver-reported screen dimensions if available (matches device aspect ratio)
             let res: (width: Int, height: Int, ppi: Int)
-            if let rw = pipelines[connectionId]?.reportedScreenWidth,
-               let rh = pipelines[connectionId]?.reportedScreenHeight, rw > 0 && rh > 0 {
+            if let rw = pipeline.reportedScreenWidth,
+               let rh = pipeline.reportedScreenHeight, rw > 0 && rh > 0 {
                 res = (width: rw, height: rh, ppi: selectedResolution.ppi)
                 LogManager.shared.log("Sender: Using device-reported resolution \(rw)x\(rh) for \(serviceName)")
             } else {
@@ -3636,9 +3941,14 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 name: "BetterCast Display (\(serviceName))"
             )
 
-            if let displayID = displayManager.createDisplay(resolution: resolution, refreshRate: selectedFrameRate) {
+            if let displayID = displayManager.createDisplay(
+                resolution: resolution,
+                refreshRate: selectedFrameRate,
+                wideColorGamut: wideColorGamut || effectiveHDR,
+                hdrEnabled: effectiveHDR
+            ) {
                 targetDisplayID = displayID
-                pipelines[connectionId]?.virtualDisplayManager = displayManager
+                pipeline.virtualDisplayManager = displayManager
 
                 // Update InputHandler with this connection's display bounds
                 // Retry with increasing delays — macOS may take time to register the virtual display
@@ -3677,8 +3987,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // Use reported screen dimensions if available (already in pixels)
         let captureWidth: Int
         let captureHeight: Int
-        if let rw = pipelines[connectionId]?.reportedScreenWidth,
-           let rh = pipelines[connectionId]?.reportedScreenHeight, rw > 0 && rh > 0 {
+        if let rw = pipeline.reportedScreenWidth,
+           let rh = pipeline.reportedScreenHeight, rw > 0 && rh > 0 {
             captureWidth = rw
             captureHeight = rh
         } else {
@@ -3688,8 +3998,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
 
         // Adaptive quality: P2P gets full, loopback (ADB) gets medium-high, infrastructure gets capped
-        let isP2P = pipelines[connectionId]?.isP2P ?? false
-        let isLoopback = pipelines[connectionId]?.isLoopback ?? false
+        let isP2P = pipeline.isP2P
+        let isLoopback = pipeline.isLoopback
         let fps: Int
         let bitrate: Int
         let keyframeInterval: Double
@@ -3698,7 +4008,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             bitrate = selectedQuality.rawValue
             keyframeInterval = 10.0 // P2P is reliable, long interval is fine
         } else if isLoopback {
-            let isWiFiADB = pipelines[connectionId]?.isWiFiADB ?? false
+            let isWiFiADB = pipeline.isWiFiADB
             if isWiFiADB {
                 // WiFi ADB — receiver queues all frames (no drops), capped at 60fps.
                 // Bitrate capped to fit WiFi bandwidth; shorter KF interval for faster recovery.
@@ -3723,15 +4033,26 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             LogManager.shared.log("Sender: Infrastructure mode — \(fps) FPS / \(bitrate / 1_000_000) Mbps / KF every 2s for \(serviceName)")
         }
 
-        let hasReportedDims = pipelines[connectionId]?.reportedScreenWidth != nil
+        let useTCP = pipeline.forceTCP || connectionType != "UDP"
+        sendStreamFPSControl(fps, to: pipeline, useTCP: useTCP)
+
+        let hasReportedDims = pipeline.reportedScreenWidth != nil
         LogManager.shared.log("Sender: Pipeline \(serviceName): \(captureWidth)x\(captureHeight)\(hasReportedDims ? " (device)" : "") @ \(selectedQuality.name) [\(fps) FPS, P2P: \(isP2P)]")
 
         // P2P: tight 0.1s rate limit window prevents AWDL buffer bloat
         // Infrastructure: loose 1.0s window lets the encoder handle burst scenes naturally
-        let rateLimitWindow: Double = isP2P ? 0.1 : 1.0
-        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow, colorDepth: selectedBitDepth)
+        let rateLimitWindow: Double = (isP2P || (isLoopback && !pipeline.isWiFiADB)) ? 0.1 : 1.0
+        LogManager.shared.log("Sender: Experimental Speed for \(serviceName): master=\(experimentalSpeedEnabled), NV12=\(effectiveNV12Capture), speedOverQuality=\(effectiveSpeedOverQuality), dedicatedQueue=\(effectiveDedicatedCaptureQueue), reducedCopies=\(effectiveReducedDataCopies)")
+        let streamMode = effectiveHDR ? "HDR BT.2020 PQ" : (wideColorGamut ? "Wide BT.2020 SDR" : "BT.709/default")
+        LogManager.shared.log("Sender: Stream mode for \(serviceName): \(streamMode)")
+        let maximumFramesInFlight = isLoopback && !pipeline.isWiFiADB ? 2 : nil
+        let encoderID = isLoopback && !pipeline.isWiFiADB && effectiveBitDepth == .eightBit && !effectiveHDR
+            ? "com.apple.videotoolbox.videoencoder.ave.hevc"
+            : nil
+        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow, colorDepth: effectiveBitDepth, prioritizeEncodingSpeedOverQuality: effectiveSpeedOverQuality, reducedPerFrameDataCopies: effectiveReducedDataCopies, wideColorGamut: wideColorGamut, hdrEnabled: effectiveHDR, maximumFramesInFlight: maximumFramesInFlight, encoderID: encoderID)
         encoder.delegate = self
-        pipelines[connectionId]?.videoEncoder = encoder
+        guard isCurrentPipeline(pipeline, for: connectionId) else { return }
+        pipeline.videoEncoder = encoder
 
         // Audio encoder (if audio streaming enabled for this connection)
         let audioEnabled = connectedDisplays.first(where: { $0.id == connectionId })?.audioEnabled ?? audioStreamingEnabled
@@ -3739,7 +4060,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         if audioEnabled {
             let ae = AudioEncoder(connectionId: connectionId)
             ae.delegate = self
-            pipelines[connectionId]?.audioEncoder = ae
+            pipeline.audioEncoder = ae
             audioEnc = ae
             LogManager.shared.log("Sender: Audio encoder created for \(serviceName)")
         }
@@ -3750,7 +4071,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             width: captureWidth,
             height: captureHeight,
             captureFPS: Int32(fps),
-            colorDepth: selectedBitDepth
+            colorDepth: effectiveBitDepth,
+            useNV12Capture: effectiveNV12Capture,
+            useDedicatedCaptureQueue: effectiveDedicatedCaptureQueue,
+            wideColorGamut: wideColorGamut,
+            hdrEnabled: effectiveHDR
         )
         recorder.onCaptureFPSUpdate = { [weak self] measuredFPS in
             DispatchQueue.main.async {
@@ -3759,7 +4084,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
         recorder.captureAudio = audioEnabled
         recorder.audioEncoder = audioEnc
-        pipelines[connectionId]?.screenRecorder = recorder
+        guard isCurrentPipeline(pipeline, for: connectionId) else {
+            recorder.stopCapture()
+            return
+        }
+        pipeline.screenRecorder = recorder
 
         Task {
             await recorder.startCapture()
@@ -3770,15 +4099,17 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     private var encodedFrameCount: Int = 0
 
     func videoEncoder(_ encoder: VideoEncoder, didEncode data: Data, for connectionId: UUID, isKeyframe: Bool) {
+        guard let pipeline = pipeline(for: connectionId),
+              pipeline.matchesVideoEncoder(encoder) else { return }
+
         encodedStatsLock.lock()
         encodedFrameCountWindow += 1
+        encodedFrameCount += 1
+        let frameNumber = encodedFrameCount
         encodedStatsLock.unlock()
 
-        guard let pipeline = pipelines[connectionId] else { return }
-
-        encodedFrameCount += 1
-        if encodedFrameCount <= 3 || encodedFrameCount % 300 == 0 {
-            LogManager.shared.log("Sender: Sending frame #\(encodedFrameCount) (\(data.count) bytes, KF: \(isKeyframe), sendInProgress: \(pipeline.sendInProgress)) to \(pipeline.service.name)")
+        if frameNumber <= 3 || frameNumber % 300 == 0 {
+            LogManager.shared.log("Sender: Sending frame #\(frameNumber) (\(data.count) bytes, KF: \(isKeyframe), sendInProgress: \(pipeline.sendInProgress)) to \(pipeline.service.name)")
         }
 
         // Determine if this connection uses TCP framing (ADB/localhost always TCP, else follow global)
@@ -3799,13 +4130,17 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             let headerSize = 8
             let maxPayload = mtu - headerSize
 
+            transferStatsLock.lock()
             udpFrameId &+= 1
             let thisFrameId = udpFrameId
+            transferStatsLock.unlock()
 
             let totalData = data
             let totalCount = totalData.count
 
+            transferStatsLock.lock()
             bytesSentWindow += totalCount
+            transferStatsLock.unlock()
 
             let totalChunks = UInt16((totalCount + maxPayload - 1) / maxPayload)
 
@@ -3871,23 +4206,21 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 packet.append(data)
             }
 
+            transferStatsLock.lock()
             bytesSentWindow += packet.count
+            transferStatsLock.unlock()
 
             // Mark send in progress for backpressure (infrastructure only)
             if !pipeline.isP2P {
-                pipelines[connectionId]?.sendInProgress = true
-                pipelines[connectionId]?.lastSendTimeNs = DispatchTime.now().uptimeNanoseconds
+                pipeline.sendInProgress = true
+                pipeline.lastSendTimeNs = DispatchTime.now().uptimeNanoseconds
             }
 
             pipeline.connection.send(content: packet, completion: .contentProcessed { [weak self] error in
-                DispatchQueue.main.async { [weak self] in
-                    self?.pipelines[connectionId]?.sendInProgress = false
-                }
+                guard let self = self, self.isCurrentPipeline(pipeline, for: connectionId) else { return }
+                pipeline.sendInProgress = false
                 if let error = error {
                     LogManager.shared.log("Sender: TCP Send Error to \(pipeline.service.name): \(error)")
-                    DispatchQueue.main.async { [weak self] in
-                        self?.pipelines[connectionId]?.sendInProgress = false
-                    }
                 }
             })
         }
@@ -3895,7 +4228,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
     // AudioEncoderDelegate - Send AAC audio to the specific connection
     func audioEncoder(_ encoder: AudioEncoder, didEncode data: Data, for connectionId: UUID) {
-        guard let pipeline = pipelines[connectionId] else { return }
+        guard let pipeline = pipeline(for: connectionId), pipeline.matchesAudioEncoder(encoder) else { return }
 
         // Legacy receivers (iOS/Mac Swift) don't support audio — skip
         guard pipeline.supportsTypeByte else { return }
@@ -3908,7 +4241,9 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         var packet = Data(bytes: &lengthPrefix, count: 4)
         packet.append(typedPayload)
 
+        transferStatsLock.lock()
         bytesSentWindow += packet.count
+        transferStatsLock.unlock()
 
         pipeline.connection.send(content: packet, completion: .contentProcessed { error in
             if let error = error {

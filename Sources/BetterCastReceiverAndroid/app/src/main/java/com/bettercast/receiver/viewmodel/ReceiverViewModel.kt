@@ -41,6 +41,9 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     private val _deviceIp = MutableStateFlow<String?>(null)
     val deviceIp: StateFlow<String?> = _deviceIp.asStateFlow()
 
+    private val _streamFps = MutableStateFlow(120)
+    val streamFps: StateFlow<Int> = _streamFps.asStateFlow()
+
     val tcpServer = TcpClient()
     val videoDecoder = VideoDecoder()
     private val serviceAdvertiser = ServiceAdvertiser(application)
@@ -72,6 +75,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                             }
                             _connectedSenderName.value = null
                             videoDecoder.stop()
+                            resetStreamFps()
                         }
                     }
                     ConnectionState.ERROR -> {
@@ -80,6 +84,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                     }
                     ConnectionState.IDLE -> {
                         wasConnected = false
+                        resetStreamFps()
                         _state.value = ReceiverState.WAITING
                         _statusMessage.value = "Starting..."
                     }
@@ -95,6 +100,9 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         // Wire TCP frame data to video decoder
         tcpServer.onFrameReceived = { data ->
             videoDecoder.onFrameData(data)
+        }
+        tcpServer.onStreamFpsReceived = { fps ->
+            applyStreamFps(fps)
         }
 
         // Start the server and advertise
@@ -117,12 +125,15 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
             // Start UDP client on the same port
             val udp = UdpClient(port)
             udp.onFrameReassembled = { data ->
-                videoDecoder.onFrameData(data)
+                if (!handleStreamFpsControl(data)) {
+                    videoDecoder.onFrameData(data)
+                }
             }
             udp.onGapDetected = {
                 videoDecoder.requestKeyframeIfNeeded()
             }
             udp.onSenderConnected = {
+                resetStreamFps()
                 viewModelScope.launch {
                     _state.value = ReceiverState.CONNECTED
                     _statusMessage.value = "Connected to sender (UDP)"
@@ -141,6 +152,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         tcpServer.disconnect()
         udpClient?.stop()
         videoDecoder.stop()
+        resetStreamFps()
         _connectedSenderName.value = null
         _state.value = ReceiverState.WAITING
         _statusMessage.value = "Waiting for sender to connect..."
@@ -150,12 +162,15 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         if (port > 0) {
             val udp = UdpClient(port)
             udp.onFrameReassembled = { data ->
-                videoDecoder.onFrameData(data)
+                if (!handleStreamFpsControl(data)) {
+                    videoDecoder.onFrameData(data)
+                }
             }
             udp.onGapDetected = {
                 videoDecoder.requestKeyframeIfNeeded()
             }
             udp.onSenderConnected = {
+                resetStreamFps()
                 viewModelScope.launch {
                     _state.value = ReceiverState.CONNECTED
                     _statusMessage.value = "Connected to sender (UDP)"
@@ -179,6 +194,28 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun applyStreamFps(fps: Int) {
+        if (fps !in setOf(30, 60, 120)) {
+            Log.w(TAG, "Ignoring unsupported negotiated stream FPS: ${fps}Hz")
+            return
+        }
+        _streamFps.value = fps
+        videoDecoder.setExpectedFps(fps)
+        Log.i(TAG, "Negotiated stream FPS: ${fps}Hz")
+    }
+
+    private fun resetStreamFps() {
+        _streamFps.value = 120
+        videoDecoder.setExpectedFps(120)
+    }
+
+    private fun handleStreamFpsControl(data: ByteArray): Boolean {
+        if (data.size != 3 || (data[0].toInt() and 0xFF) != 0x03) return false
+        val fps = ((data[1].toInt() and 0xFF) shl 8) or (data[2].toInt() and 0xFF)
+        applyStreamFps(fps)
+        return true
+    }
+
     /** Fully stop the receiver (release port). Used when switching to Sender mode. */
     fun stopReceiver() {
         serviceAdvertiser.stopAdvertising()
@@ -186,6 +223,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         udpClient?.destroy()
         udpClient = null
         videoDecoder.stop()
+        resetStreamFps()
         _state.value = ReceiverState.WAITING
         _statusMessage.value = "Stopped"
     }

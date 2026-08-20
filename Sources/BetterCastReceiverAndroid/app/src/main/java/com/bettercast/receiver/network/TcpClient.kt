@@ -55,6 +55,7 @@ class TcpClient {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     var onFrameReceived: ((ByteArray) -> Unit)? = null
+    var onStreamFpsReceived: ((Int) -> Unit)? = null
 
     /** The port the server is listening on (0 = not yet bound) */
     var listeningPort: Int = 0
@@ -170,7 +171,7 @@ class TcpClient {
                     input.readFully(buffer)
 
                     // Check for type byte prefix (added with audio streaming)
-                    // 0x01 = video, 0x02 = audio
+                    // 0x01 = video, 0x02 = audio, 0x03 = stream FPS
                     if (buffer.isNotEmpty()) {
                         val typeByte = buffer[0].toInt() and 0xFF
                         if (typeByte == 0x01 && buffer.size > 1) {
@@ -191,6 +192,16 @@ class TcpClient {
                                 Log.i(TAG, "Audio packet #$audioCount: ${audioData.size} bytes")
                             }
                             onAudioReceived?.invoke(audioData)
+                            continue
+                        } else if (typeByte == 0x03) {
+                            if (buffer.size >= 3) {
+                                val fps = ((buffer[1].toInt() and 0xFF) shl 8) or
+                                        (buffer[2].toInt() and 0xFF)
+                                Log.i(TAG, "Stream FPS control received: ${fps}Hz")
+                                onStreamFpsReceived?.invoke(fps)
+                            } else {
+                                Log.w(TAG, "Invalid stream FPS control length: ${buffer.size}")
+                            }
                             continue
                         }
                     }

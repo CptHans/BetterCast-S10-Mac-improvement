@@ -1,6 +1,7 @@
 import Foundation
 import VideoToolbox
 import CoreMedia
+import CoreVideo
 
 protocol VideoEncoderDelegate: AnyObject {
     func videoEncoder(_ encoder: VideoEncoder, didEncode data: Data, for connectionId: UUID, isKeyframe: Bool)
@@ -13,6 +14,11 @@ class VideoEncoder {
     private var frameCount = 0
     private let bitrate: Int
     private let colorDepth: ColorDepth
+    private let prioritizeEncodingSpeedOverQuality: Bool
+    private let reducedPerFrameDataCopies: Bool
+    private let wideColorGamut: Bool
+    private let hdrEnabled: Bool
+    private let maximumFramesInFlight: Int?
 
     // Cache for headers so we can re-send them if needed
     private var cachedVPS: Data?
@@ -25,25 +31,41 @@ class VideoEncoder {
 
     private var expectedFPS: Int
     private var callbackErrorCount = 0
+    private let encodeMetricsLock = NSLock()
+    private var encodeFramesInFlight = 0
+    private var encodeMaxFramesInFlight = 0
+    private var encodeLatencyTotalUs: UInt64 = 0
+    private var encodeLatencySamples = 0
+    private var encodeSourceDrops = 0
+    private var encodeMetricsStartedAtNs = DispatchTime.now().uptimeNanoseconds
 
-    init(connectionId: UUID, width: Int, height: Int, bitrate: Int = 20_000_000, expectedFPS: Int = 120, keyframeIntervalSeconds: Double = 10.0, rateLimitWindow: Double = 1.0, colorDepth: ColorDepth = .tenBit) {
+    init(connectionId: UUID, width: Int, height: Int, bitrate: Int = 20_000_000, expectedFPS: Int = 120, keyframeIntervalSeconds: Double = 10.0, rateLimitWindow: Double = 1.0, colorDepth: ColorDepth = .tenBit, prioritizeEncodingSpeedOverQuality: Bool = false, reducedPerFrameDataCopies: Bool = false, wideColorGamut: Bool = false, hdrEnabled: Bool = false, maximumFramesInFlight: Int? = nil, encoderID: String? = nil) {
         self.connectionId = connectionId
         self.bitrate = bitrate
-        self.colorDepth = colorDepth
+        self.colorDepth = hdrEnabled ? .tenBit : colorDepth
+        self.prioritizeEncodingSpeedOverQuality = prioritizeEncodingSpeedOverQuality
+        self.reducedPerFrameDataCopies = reducedPerFrameDataCopies
+        self.wideColorGamut = wideColorGamut
+        self.hdrEnabled = hdrEnabled
+        self.maximumFramesInFlight = maximumFramesInFlight
         self.expectedFPS = expectedFPS
         self.keyframeThrottleInterval = max(0.3, keyframeIntervalSeconds / 3.0) // Allow forced keyframes at 1/3 the interval
         
-        let encoderSpecification = [
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: kCFBooleanTrue as Any,
+        var encoderSpecification = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: kCFBooleanTrue as Any
-        ] as CFDictionary
+        ]
+        if let encoderID {
+            encoderSpecification[kVTVideoEncoderSpecification_EncoderID as String] = encoderID
+        } else {
+            encoderSpecification[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = kCFBooleanTrue
+        }
 
         let status = VTCompressionSessionCreate(
             allocator: nil,
             width: Int32(width),
             height: Int32(height),
             codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: encoderSpecification,
+            encoderSpecification: encoderSpecification as CFDictionary,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: { (outputCallbackRefCon, _, status, flags, sampleBuffer) in
@@ -64,16 +86,16 @@ class VideoEncoder {
         
         // Configuration for Low-Latency Real-Time Encoding
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        let profileLevel = colorDepth == .eightBit ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_HEVC_Main10_AutoLevel
+        let profileLevel = self.colorDepth == .eightBit ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_HEVC_Main10_AutoLevel
         let profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profileLevel)
         if profileStatus != noErr {
-            LogManager.shared.log("VideoEncoder: Failed to set HEVC profile \(colorDepth.label): \(profileStatus)")
+            LogManager.shared.log("VideoEncoder: Failed to set HEVC profile \(self.colorDepth.label): \(profileStatus)")
         }
-        let outputBitDepthStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_OutputBitDepth, value: colorDepth.rawValue as CFNumber)
+        let outputBitDepthStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_OutputBitDepth, value: self.colorDepth.rawValue as CFNumber)
         if outputBitDepthStatus == kVTPropertyNotSupportedErr {
-            LogManager.shared.log("VideoEncoder: OutputBitDepth is not separately supported; the HEVC \(colorDepth == .eightBit ? "Main" : "Main10") profile controls bit depth")
+            LogManager.shared.log("VideoEncoder: OutputBitDepth is not separately supported; the HEVC \(self.colorDepth == .eightBit ? "Main" : "Main10") profile controls bit depth")
         } else if outputBitDepthStatus != noErr {
-            LogManager.shared.log("VideoEncoder: Failed to set output bit depth \(colorDepth.rawValue): \(outputBitDepthStatus)")
+            LogManager.shared.log("VideoEncoder: Failed to set output bit depth \(self.colorDepth.rawValue): \(outputBitDepthStatus)")
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ReferenceBufferCount, value: 1 as CFNumber)
         
@@ -93,6 +115,29 @@ class VideoEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse) // Crucial for Real-Time
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: expectedFPS as CFNumber)
 
+        if prioritizeEncodingSpeedOverQuality {
+            let speedStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+            LogManager.shared.log("VideoEncoder: PrioritizeEncodingSpeedOverQuality \(speedStatus == noErr ? "accepted" : "rejected (status: \(speedStatus))")")
+        }
+
+        if hdrEnabled {
+            let primariesStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_2020)
+            LogManager.shared.log("VideoEncoder: ColorPrimaries BT.2020 HDR \(primariesStatus == noErr ? "accepted" : "rejected (status: \(primariesStatus))")")
+            let transferFunctionStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
+            LogManager.shared.log("VideoEncoder: TransferFunction BT.2020 PQ \(transferFunctionStatus == noErr ? "accepted" : "rejected (status: \(transferFunctionStatus))")")
+            let matrixStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_2020)
+            LogManager.shared.log("VideoEncoder: YCbCrMatrix BT.2020 \(matrixStatus == noErr ? "accepted" : "rejected (status: \(matrixStatus))")")
+            let metadataStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_HDRMetadataInsertionMode, value: kVTHDRMetadataInsertionMode_Auto)
+            LogManager.shared.log("VideoEncoder: HDRMetadataInsertionMode Auto \(metadataStatus == noErr ? "accepted" : "rejected (status: \(metadataStatus))")")
+        } else if wideColorGamut {
+            let primariesStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_2020)
+            LogManager.shared.log("VideoEncoder: ColorPrimaries BT.2020 SDR \(primariesStatus == noErr ? "accepted" : "rejected (status: \(primariesStatus))")")
+            let transferFunctionStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+            LogManager.shared.log("VideoEncoder: TransferFunction BT.709 SDR \(transferFunctionStatus == noErr ? "accepted" : "rejected (status: \(transferFunctionStatus))")")
+            let matrixStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_2020)
+            LogManager.shared.log("VideoEncoder: YCbCrMatrix BT.2020 \(matrixStatus == noErr ? "accepted" : "rejected (status: \(matrixStatus))")")
+        }
+
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
         if prepareStatus != noErr {
             LogManager.shared.log("VideoEncoder: Failed to prepare session: \(prepareStatus)")
@@ -107,22 +152,23 @@ class VideoEncoder {
                 valueOut: UnsafeMutableRawPointer(valuePointer)
             )
         }
-        let profileName = colorDepth == .eightBit ? "HEVC Main" : "HEVC Main10"
+        var encoderIDValue: CFTypeRef?
+        let encoderIDStatus = withUnsafeMutablePointer(to: &encoderIDValue) { valuePointer in
+            VTSessionCopyProperty(
+                session,
+                key: kVTCompressionPropertyKey_EncoderID,
+                allocator: nil,
+                valueOut: UnsafeMutableRawPointer(valuePointer)
+            )
+        }
+        let activeEncoderID = encoderIDStatus == noErr ? (encoderIDValue as? String ?? "unknown") : "unavailable (status: \(encoderIDStatus))"
+        let profileName = self.colorDepth == .eightBit ? "HEVC Main" : "HEVC Main10"
+        let streamMode = hdrEnabled ? "HDR BT.2020 PQ" : (wideColorGamut ? "Wide BT.2020 SDR" : "BT.709/default")
         if hardwareStatus == noErr, let hardwareValue {
             let usingHardware = (hardwareValue as? NSNumber)?.boolValue ?? false
-            LogManager.shared.log("VideoEncoder: Initialized (\(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s, profile: \(profileName), depth: \(colorDepth.rawValue)-bit, hardware: \(usingHardware))")
+            LogManager.shared.log("VideoEncoder: Initialized (\(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s, profile: \(profileName), depth: \(self.colorDepth.rawValue)-bit, mode: \(streamMode), encoder: \(activeEncoderID), hardware: \(usingHardware))")
         } else {
-            var encoderIDValue: CFTypeRef?
-            let encoderIDStatus = withUnsafeMutablePointer(to: &encoderIDValue) { valuePointer in
-                VTSessionCopyProperty(
-                    session,
-                    key: kVTCompressionPropertyKey_EncoderID,
-                    allocator: nil,
-                    valueOut: UnsafeMutableRawPointer(valuePointer)
-                )
-            }
-            let encoderID = encoderIDStatus == noErr ? (encoderIDValue as? String ?? "unknown") : "unavailable (status: \(encoderIDStatus))"
-            LogManager.shared.log("VideoEncoder: Initialized (\(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s, profile: \(profileName), depth: \(colorDepth.rawValue)-bit, encoder: \(encoderID), hardware status unavailable: \(hardwareStatus))")
+            LogManager.shared.log("VideoEncoder: Initialized (\(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s, profile: \(profileName), depth: \(self.colorDepth.rawValue)-bit, mode: \(streamMode), encoder: \(activeEncoderID), hardware status unavailable: \(hardwareStatus))")
         }
     }
     
@@ -134,6 +180,16 @@ class VideoEncoder {
     func encode(sampleBuffer: CMSampleBuffer) {
         guard let session = compressionSession,
               let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        encodeMetricsLock.lock()
+        if let maximumFramesInFlight, encodeFramesInFlight >= maximumFramesInFlight {
+            encodeSourceDrops += 1
+            encodeMetricsLock.unlock()
+            return
+        }
+        encodeFramesInFlight += 1
+        encodeMaxFramesInFlight = max(encodeMaxFramesInFlight, encodeFramesInFlight)
+        encodeMetricsLock.unlock()
 
         let presentationTimestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let duration = CMSampleBufferGetDuration(sampleBuffer)
@@ -167,11 +223,14 @@ class VideoEncoder {
         )
         
         if status != noErr {
+             recordEncodeCompletion(presentationTimeStamp: nil)
              LogManager.shared.log("VideoEncoder: Encode failed \(status)")
         }
     }
     
     private func compressionCallback(status: OSStatus, flags: VTEncodeInfoFlags, sampleBuffer: CMSampleBuffer?) {
+        let metricPresentationTimeStamp = sampleBuffer.map(CMSampleBufferGetPresentationTimeStamp)
+        recordEncodeCompletion(presentationTimeStamp: metricPresentationTimeStamp)
         guard status == noErr else {
             callbackErrorCount += 1
             if callbackErrorCount <= 3 || callbackErrorCount % 300 == 0 {
@@ -194,6 +253,11 @@ class VideoEncoder {
             extractAndCacheParameterSets(from: description)
         }
         
+        if reducedPerFrameDataCopies {
+            emitReducedCopyPacket(sampleBuffer: sampleBuffer, presentationTimeStamp: presentationTimeStamp, isKeyframe: isKeyframe)
+            return
+        }
+
         var coalescedData = Data()
         
         // 2. Handle Header Bundling for Keyframes
@@ -272,6 +336,100 @@ class VideoEncoder {
              packetWithPTS.append(coalescedData)
             
              delegate?.videoEncoder(self, didEncode: packetWithPTS, for: connectionId, isKeyframe: isKeyframe)
+        }
+    }
+
+    private func recordEncodeCompletion(presentationTimeStamp: CMTime?) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        var report: (averageUs: UInt64, maxInFlight: Int, currentInFlight: Int, samples: Int, sourceDrops: Int)?
+
+        encodeMetricsLock.lock()
+        encodeFramesInFlight = max(0, encodeFramesInFlight - 1)
+        if let presentationTimeStamp {
+            let now = CMClockGetTime(CMClockGetHostTimeClock())
+            let latencySeconds = CMTimeGetSeconds(CMTimeSubtract(now, presentationTimeStamp))
+            if latencySeconds.isFinite && latencySeconds >= 0 && latencySeconds < 10 {
+                encodeLatencyTotalUs += UInt64(latencySeconds * 1_000_000)
+                encodeLatencySamples += 1
+            }
+        }
+        if nowNs - encodeMetricsStartedAtNs >= 5_000_000_000 {
+            let averageUs = encodeLatencySamples == 0 ? 0 : encodeLatencyTotalUs / UInt64(encodeLatencySamples)
+            report = (averageUs, encodeMaxFramesInFlight, encodeFramesInFlight, encodeLatencySamples, encodeSourceDrops)
+            encodeLatencyTotalUs = 0
+            encodeLatencySamples = 0
+            encodeSourceDrops = 0
+            encodeMaxFramesInFlight = encodeFramesInFlight
+            encodeMetricsStartedAtNs = nowNs
+        }
+        encodeMetricsLock.unlock()
+
+        if let report {
+            LogManager.shared.log("VideoEncoder: Latency avg=\(report.averageUs)us maxInFlight=\(report.maxInFlight) currentInFlight=\(report.currentInFlight) samples=\(report.samples) sourceDrops=\(report.sourceDrops)")
+        }
+    }
+
+    private func emitReducedCopyPacket(sampleBuffer: CMSampleBuffer, presentationTimeStamp: CMTime, isKeyframe: Bool) {
+        var packet = Data(capacity: 8)
+        var ptsNanos = UInt64(presentationTimeStamp.seconds * 1_000_000_000)
+        packet.append(Data(bytes: &ptsNanos, count: 8))
+
+        if isKeyframe, let description = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            var parameterSetCount: size_t = 0
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(description, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &parameterSetCount, nalUnitHeaderLengthOut: nil)
+            if parameterSetCount >= 3 {
+                for index in 0..<parameterSetCount {
+                    var pointer: UnsafePointer<UInt8>?
+                    var size = 0
+                    let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(description, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                    guard status == noErr, let pointer else { return }
+                    appendAVCCNAL(to: &packet, bytes: pointer, count: size)
+                }
+            } else if let vps = cachedVPS, let sps = cachedSPS, let pps = cachedPPS {
+                appendAVCCNAL(to: &packet, data: vps)
+                appendAVCCNAL(to: &packet, data: sps)
+                appendAVCCNAL(to: &packet, data: pps)
+                LogManager.shared.log("VideoEncoder: Injected Cached VPS/SPS/PPS")
+            }
+        }
+
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var lengthAtOffset = 0
+        var totalLength = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &totalLength, dataPointerOut: &dataPointer) == noErr,
+              totalLength > 0 else { return }
+
+        packet.reserveCapacity(packet.count + totalLength)
+        let payloadOffset = packet.count
+        packet.count += totalLength
+        let copyStatus = packet.withUnsafeMutableBytes { rawBuffer -> OSStatus in
+            guard let destination = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+            let destinationStart = destination.advanced(by: payloadOffset)
+            if lengthAtOffset >= totalLength, let dataPointer {
+                memcpy(destinationStart, dataPointer, totalLength)
+                return noErr
+            }
+            return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: totalLength, destination: destinationStart)
+        }
+        guard copyStatus == noErr else {
+            LogManager.shared.log("VideoEncoder: Reduced-copy payload extraction failed (status: \(copyStatus))")
+            return
+        }
+        delegate?.videoEncoder(self, didEncode: packet, for: connectionId, isKeyframe: isKeyframe)
+    }
+
+    private func appendAVCCNAL(to packet: inout Data, bytes: UnsafePointer<UInt8>, count: Int) {
+        var length = UInt32(count).bigEndian
+        packet.append(Data(bytes: &length, count: 4))
+        packet.append(bytes, count: count)
+    }
+
+    private func appendAVCCNAL(to packet: inout Data, data: Data) {
+        data.withUnsafeBytes { rawBuffer in
+            if let baseAddress = rawBuffer.baseAddress {
+                appendAVCCNAL(to: &packet, bytes: baseAddress.assumingMemoryBound(to: UInt8.self), count: data.count)
+            }
         }
     }
     
