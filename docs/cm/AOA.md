@@ -39,3 +39,24 @@ if a message's total length is a multiple of 512, append one PING (13 bytes) aft
 - Mac UserDefaults `cm.transport.aoa` (Bool, default **false** until verified): when true, "Android (USB)"
   tries the tunnel first; if the accessory is not ready within 8 s, it falls back to adb forward and logs why.
 - Every state change is logged on both sides with the prefix `AOA:`.
+
+## v2 (2026-11-30, after the first hardware test) — supersedes the framing section above
+First hardware run: the Tab opened the accessory while the Mac was already streaming, read from the
+middle of a message (`invalid frame length 215910991 for type 0x92`), dropped the link permanently and
+waited for an attach that never came. v2 makes the link self-synchronising and handshaked:
+
+- **Header is 6 bytes:** `[0xBC magic][type][4-byte BE length][payload]`. Max DATA payload 16 378
+  (header + payload ≤ 16 384). Types: 0x01 OPEN, 0x02 DATA, 0x03 CLOSE, 0x04 PING, 0x05 PONG, **0x06 HELLO**.
+- **Resync, never fail on framing:** a header is valid only if magic == 0xBC, type ∈ 1…6, and length fits
+  the type (OPEN/CLOSE/HELLO: 0; PING/PONG: 8; DATA: 1…16 378). Otherwise drop ONE byte and rescan.
+  Count skipped bytes and log one line per resync episode (`AOA: resynced after N bytes`).
+- **HELLO (Tab → Mac, length 0):** the Tab sends it immediately after opening the accessory, and again in
+  reply to every PING while it has no open session. On HELLO the Mac: if a local client is connected,
+  sends OPEN (Tab closes any old socket and opens a fresh one to 127.0.0.1:51820) followed by any data it
+  buffered; if no client is connected, does nothing.
+- **Mac holds data until HELLO:** after (re)opening the USB interface, the Mac sends no OPEN/DATA until it
+  has received a HELLO. Client data arriving before that is buffered (max 4 MB; on overflow close the local
+  client). PINGs are sent every 500 ms until the first HELLO, then every 2 s.
+- **Tab self-recovers:** when the USB link fails, the Tab retries `openAccessory` every 1 s for as long as
+  UsbManager still lists the CMST/BetterCast accessory (no re-plug or attach intent needed).
+- Padding rule unchanged (total write length % 512 == 0 → append a PING, now 14 bytes).
