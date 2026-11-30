@@ -19,6 +19,12 @@ estimated ~30 ms glass to glass.
   Bugs fixed on the way: COM double pointer, double plugin release, SEND_STRING index in wIndex, ZLP read as EOF
   by Android, OUT buffer lifetime, IOBufferMutableData setLength crash, tunnel stopped on activity recreation.
 
+- **Capture A/B (2026-11-30, AOA tunnel, 2960x1848 @120, full-screen test animation, 20 s each):**
+  base (queueDepth 2, maxInFlight 2): 110/104 fps, frame age 8.8/9.6 ms, 0 drops; queueDepth 3: 110 fps, 8.3 ms
+  (within base-to-base noise); maxInFlight 1: 93 fps, 364 source drops — worse; queueDepth 1: ScreenCaptureKit
+  stops delivering (25 fps repeats) — unusable. Keep the defaults. Each variant switch rebuilds the virtual
+  display and reshuffles the user's screens (locked the Mac once) — never run A/B while the user works.
+
 ## Latency ideas, measure first
 1. Measure the adb forward tunnel cost (RTT + jitter at 50 Mbps) on the cable. If significant, try USB
    tethering (plain network over USB), then Android Open Accessory (custom raw USB channel) as the lean option.
