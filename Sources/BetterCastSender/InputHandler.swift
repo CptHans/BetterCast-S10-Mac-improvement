@@ -5,6 +5,12 @@ import Cocoa
 class InputHandler {
     static let shared = InputHandler()
 
+    /// Every piece of mutable input state belongs to this serial queue. Callers can
+    /// arrive on any thread (network callbacks, the main thread), but posted events must
+    /// stay ordered: the stream is a sequence of down/move/up and reordering it would
+    /// leave a button latched or a drag with no start.
+    private let queue = DispatchQueue(label: "bettercast.input", qos: .userInteractive)
+
     // Per-connection display bounds for multi-display routing
     private var displayBoundsMap: [UUID: CGRect] = [:]
 
@@ -14,46 +20,41 @@ class InputHandler {
     private var fallbackHeight: CGFloat = 1080
 
     func updateDisplayBounds(bounds: CGRect, for connectionId: UUID) {
-        displayBoundsMap[connectionId] = bounds
-        LogManager.shared.log("InputHandler: Updated bounds for connection \(connectionId.uuidString.prefix(8)): \(bounds)")
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.displayBoundsMap[connectionId] = bounds
+            LogManager.shared.log("InputHandler: Updated bounds for connection \(connectionId.uuidString.prefix(8)): \(bounds)")
+        }
     }
 
     func removeDisplayBounds(for connectionId: UUID) {
-        displayBoundsMap.removeValue(forKey: connectionId)
-        // A device that disconnects mid-drag would otherwise leave its button latched
-        // down, and every later move on that connection would post as a drag.
-        releaseButtons(for: connectionId)
-    }
-
-    /// Drop any latched button state, and lift a button that is genuinely still down
-    /// so the Mac is not left holding a click nobody can release.
-    private func releaseButtons(for connectionId: UUID) {
-        if leftButtonDown.remove(connectionId) != nil {
-            postMouseEvent(type: .leftMouseUp, point: currentCursorPoint(), button: .left)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.displayBoundsMap.removeValue(forKey: connectionId)
+            self.connectionClosedLocked(connectionId)
         }
-        if rightButtonDown.remove(connectionId) != nil {
-            postMouseEvent(type: .rightMouseUp, point: currentCursorPoint(), button: .right)
-        }
-        // Leaving a stylus in range after its device has gone keeps apps in a
-        // pressure-aware mode with nothing driving it.
-        if stylusInProximity.remove(connectionId) != nil {
-            postProximity(entering: false)
-        }
-    }
-
-    private func currentCursorPoint() -> CGPoint {
-        CGEvent(source: nil)?.location ?? .zero
     }
 
     func getDisplayBounds(for connectionId: UUID) -> CGRect {
-        return displayBoundsMap[connectionId] ?? .zero
+        // Read on the queue as well so a caller cannot see a dictionary mid-mutation.
+        queue.sync { displayBoundsMap[connectionId] ?? .zero }
     }
 
     func removeAllDisplayBounds() {
-        for id in displayBoundsMap.keys { releaseButtons(for: id) }
-        displayBoundsMap.removeAll()
+        queue.async { [weak self] in
+            guard let self else { return }
+            // Release every connection that left state behind, not just those that
+            // still have bounds: a device can disconnect after its bounds were dropped.
+            var connections = Set(self.displayBoundsMap.keys)
+            connections.formUnion(self.leftButtonDown)
+            connections.formUnion(self.rightButtonDown)
+            connections.formUnion(self.stylusStates.keys)
+            connections.formUnion(self.lastPoint.keys)
+            for id in connections { self.connectionClosedLocked(id) }
+            self.displayBoundsMap.removeAll()
+        }
     }
-    
+
     func checkAccessibility() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
@@ -68,6 +69,12 @@ class InputHandler {
     private var logThrottle = 0
 
     func handle(event: InputEvent, for connectionId: UUID) {
+        queue.async { [weak self] in
+            self?.handleEvent(event, for: connectionId)
+        }
+    }
+
+    private func handleEvent(_ event: InputEvent, for connectionId: UUID) {
         let bounds: CGRect
         let usingFallback: Bool
         if let b = displayBoundsMap[connectionId] {
@@ -81,6 +88,9 @@ class InputHandler {
         let x = bounds.origin.x + (CGFloat(event.x) * bounds.width)
         let y = bounds.origin.y + (CGFloat(event.y) * bounds.height)
         let point = CGPoint(x: x, y: y)
+        // Remembered so a disconnect can lift a button where the user actually left it
+        // rather than wherever the pointer happens to be now.
+        lastPoint[connectionId] = point
 
         // Log every 60th mouse event to avoid spam
         if event.type == .mouseMove {
@@ -194,6 +204,9 @@ class InputHandler {
     private var leftButtonDown: Set<UUID> = []
     private var rightButtonDown: Set<UUID> = []
 
+    /// Last point each connection posted, used to release its buttons on disconnect.
+    private var lastPoint: [UUID: CGPoint] = [:]
+
     // MARK: - Stylus
 
     // A synthetic tablet, deliberately not impersonating a real vendor so it is
@@ -202,36 +215,93 @@ class InputHandler {
     private let tabletVendorID: Int64 = 0x0BC0      // "BC"
     private let tabletProductID: Int64 = 0x0001
     private let tabletDeviceID: Int64 = 1
-    /// Advertises pressure, tilt and rotation so apps enable their pressure-aware paths.
+    /// Advertises pressure and tilt so apps enable their pressure-aware paths.
+    /// 0x05C7 does not include rotation (0x0010); these synthetic events never set it.
     private let tabletCapabilityMask: Int64 = 0x05C7
 
-    /// Connections whose stylus macOS currently believes is near the tablet.
-    private var stylusInProximity: Set<UUID> = []
+    private enum StylusPointerType: Equatable {
+        case pen
+        case eraser
+
+        var proximityValue: Int64 {
+            self == .eraser ? Int64(NX_TABLET_POINTER_ERASER) : Int64(NX_TABLET_POINTER_PEN)
+        }
+    }
+
+    private enum StylusButton: Equatable {
+        case none
+        case left
+        case right
+    }
+
+    private struct StylusState {
+        var inProximity = false
+        var pointerType: StylusPointerType = .pen
+        var buttonDown: StylusButton = .none
+    }
+
+    /// Proximity, current tool and held button, per connection. Two tablets can point
+    /// at two displays at once, so this cannot be global.
+    private var stylusStates: [UUID: StylusState] = [:]
 
     private func handleTablet(event: InputEvent, point: CGPoint, pressure: Double, connectionId: UUID) {
-        let goingAway = (event.type == .leftMouseUp)
+        var state = stylusStates[connectionId] ?? StylusState()
+        let pointerType: StylusPointerType = (event.eraser == true) ? .eraser : .pen
 
-        // Apps ignore tablet data until the pointer is announced as in range.
-        if !goingAway && !stylusInProximity.contains(connectionId) {
-            postProximity(entering: true)
-            stylusInProximity.insert(connectionId)
+        // Apps ignore tablet data until the pointer is announced as in range. A tool
+        // change needs a fresh ENTER, otherwise the app keeps drawing with the old tool.
+        if !state.inProximity {
+            postProximity(entering: true, pointerType: pointerType)
+            state.inProximity = true
+            state.pointerType = pointerType
+        } else if state.pointerType != pointerType {
+            postProximity(entering: false, pointerType: state.pointerType)
+            postProximity(entering: true, pointerType: pointerType)
+            state.pointerType = pointerType
         }
 
         let cgType: CGEventType
+        let button: CGMouseButton
+        var pointButtons: Int64 = 0
         switch event.type {
         case .leftMouseDown:
+            state.buttonDown = .left
             leftButtonDown.insert(connectionId)
             cgType = .leftMouseDown
+            button = .left
+            pointButtons = 1
+        case .rightMouseDown:
+            state.buttonDown = .right
+            rightButtonDown.insert(connectionId)
+            cgType = .rightMouseDown
+            button = .right
+            pointButtons = 2
         case .leftMouseUp:
+            state.buttonDown = .none
             leftButtonDown.remove(connectionId)
             cgType = .leftMouseUp
+            button = .left
+        case .rightMouseUp:
+            state.buttonDown = .none
+            rightButtonDown.remove(connectionId)
+            cgType = .rightMouseUp
+            button = .right
         default:
             // Contact with the glass is a drag; hovering above it is a bare move.
-            cgType = leftButtonDown.contains(connectionId) ? .leftMouseDragged : .mouseMoved
+            switch state.buttonDown {
+            case .left:
+                cgType = .leftMouseDragged
+                button = .left
+                pointButtons = 1
+            case .right:
+                cgType = .rightMouseDragged
+                button = .right
+                pointButtons = 2
+            case .none:
+                cgType = .mouseMoved
+                button = .left
+            }
         }
-
-        guard let ev = CGEvent(mouseEventSource: nil, mouseType: cgType,
-                               mouseCursorPosition: point, mouseButton: .left) else { return }
 
         // Tilt is the pencil's lean flattened onto the screen's axes. Upright means no
         // lean on either axis, so cos(altitude) scales it and azimuth points it.
@@ -239,32 +309,107 @@ class InputHandler {
         let azimuth = event.azimuth ?? 0
         let lean = cos(altitude)
 
-        ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
-        ev.setDoubleValueField(.tabletEventPointPressure, value: pressure)
-        ev.setDoubleValueField(.tabletEventTiltX, value: cos(azimuth) * lean)
-        ev.setDoubleValueField(.tabletEventTiltY, value: sin(azimuth) * lean)
-        ev.setIntegerValueField(.tabletEventDeviceID, value: tabletDeviceID)
-        ev.post(tap: .cghidEventTap)
+        let isDownOrUp = event.type == .leftMouseDown || event.type == .leftMouseUp
+            || event.type == .rightMouseDown || event.type == .rightMouseUp
+        postStylusMouseEvent(type: cgType, point: point, pressure: pressure, button: button,
+                             pointButtons: pointButtons,
+                             tiltX: cos(azimuth) * lean, tiltY: sin(azimuth) * lean,
+                             clickCount: isDownOrUp ? (event.clickCount ?? 1) : nil)
 
-        if goingAway {
-            postProximity(entering: false)
-            stylusInProximity.remove(connectionId)
+        // Receivers that report hover say exactly when the pen leaves range. Older
+        // receivers only have "tip up", so keep that as the legacy end of proximity.
+        if event.inRange == false {
+            if state.inProximity {
+                postProximity(entering: false, pointerType: state.pointerType)
+                state.inProximity = false
+            }
+        } else if event.inRange == nil && event.type == .leftMouseUp {
+            if state.inProximity {
+                postProximity(entering: false, pointerType: state.pointerType)
+                state.inProximity = false
+            }
         }
+
+        stylusStates[connectionId] = state
     }
 
     /// Tell macOS the stylus has come into or gone out of range.
-    private func postProximity(entering: Bool) {
+    private func postProximity(entering: Bool, pointerType: StylusPointerType) {
         guard let ev = CGEvent(source: nil) else { return }
         ev.type = .tabletProximity
         ev.setIntegerValueField(.tabletProximityEventVendorID, value: tabletVendorID)
         ev.setIntegerValueField(.tabletProximityEventTabletID, value: tabletProductID)
         ev.setIntegerValueField(.tabletProximityEventDeviceID, value: tabletDeviceID)
         ev.setIntegerValueField(.tabletProximityEventSystemTabletID, value: 0)
-        ev.setIntegerValueField(.tabletProximityEventPointerType,
-                                value: Int64(NX_TABLET_POINTER_PEN))
+        ev.setIntegerValueField(.tabletProximityEventPointerType, value: pointerType.proximityValue)
         ev.setIntegerValueField(.tabletProximityEventCapabilityMask, value: tabletCapabilityMask)
         ev.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
         ev.post(tap: .cghidEventTap)
+    }
+
+    /// A tablet-shaped mouse event. Both pressure fields are set: AppKit derives
+    /// NSEvent.pressure from .mouseEventPressure, and leaving it out made every stroke
+    /// report 1.0 even though the tablet point pressure was correct. Tablet apps also
+    /// read the button mask, which mouse events alone do not populate.
+    private func postStylusMouseEvent(type: CGEventType, point: CGPoint, pressure: Double,
+                                      button: CGMouseButton, pointButtons: Int64,
+                                      tiltX: Double, tiltY: Double, clickCount: Int?) {
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type,
+                               mouseCursorPosition: point, mouseButton: button) else { return }
+        ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
+        ev.setDoubleValueField(.mouseEventPressure, value: pressure)
+        ev.setDoubleValueField(.tabletEventPointPressure, value: pressure)
+        ev.setIntegerValueField(.tabletEventPointButtons, value: pointButtons)
+        ev.setDoubleValueField(.tabletEventTiltX, value: tiltX)
+        ev.setDoubleValueField(.tabletEventTiltY, value: tiltY)
+        ev.setIntegerValueField(.tabletEventDeviceID, value: tabletDeviceID)
+        if let clickCount {
+            ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
+        }
+        ev.post(tap: .cghidEventTap)
+    }
+
+    /// Drop a connection's input state. A device that vanishes mid-stroke would
+    /// otherwise leave its button latched down, so every later move on that connection
+    /// would post as a drag with no way to release it.
+    func connectionClosed(_ connectionId: UUID) {
+        queue.async { [weak self] in
+            self?.connectionClosedLocked(connectionId)
+        }
+    }
+
+    private func connectionClosedLocked(_ connectionId: UUID) {
+        let point = lastPoint[connectionId] ?? currentCursorPoint()
+
+        if let state = stylusStates.removeValue(forKey: connectionId) {
+            if state.buttonDown != .none {
+                let cgType: CGEventType = state.buttonDown == .right ? .rightMouseUp : .leftMouseUp
+                let button: CGMouseButton = state.buttonDown == .right ? .right : .left
+                postStylusMouseEvent(type: cgType, point: point, pressure: 0, button: button,
+                                     pointButtons: 0, tiltX: 0, tiltY: 0, clickCount: 1)
+                leftButtonDown.remove(connectionId)
+                rightButtonDown.remove(connectionId)
+            }
+            // Leaving a stylus in range after its device has gone keeps apps in a
+            // pressure-aware mode with nothing driving it.
+            if state.inProximity {
+                postProximity(entering: false, pointerType: state.pointerType)
+            }
+        }
+
+        // Any held button left by a finger event.
+        if leftButtonDown.remove(connectionId) != nil {
+            postMouseEvent(type: .leftMouseUp, point: point, button: .left)
+        }
+        if rightButtonDown.remove(connectionId) != nil {
+            postMouseEvent(type: .rightMouseUp, point: point, button: .right)
+        }
+
+        lastPoint.removeValue(forKey: connectionId)
+    }
+
+    private func currentCursorPoint() -> CGPoint {
+        CGEvent(source: nil)?.location ?? .zero
     }
 
     private func postMouseEvent(type: CGEventType, point: CGPoint, button: CGMouseButton, clickCount: Int = 1) {
@@ -284,6 +429,12 @@ class InputHandler {
     /// (Mission Control / App Exposé / switch space). keyCode is the BetterCast
     /// command code (600..603), not the raw macOS virtual key.
     func postTrackpadShortcut(keyCode: UInt16) {
+        queue.async { [weak self] in
+            self?.postTrackpadShortcutLocked(keyCode: keyCode)
+        }
+    }
+
+    private func postTrackpadShortcutLocked(keyCode: UInt16) {
         let virtualKey: CGKeyCode
         let label: String
         switch keyCode {

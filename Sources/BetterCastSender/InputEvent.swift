@@ -44,14 +44,21 @@ struct InputEvent: Codable {
     let altitude: Double?
     /// Compass direction the pencil points, in radians.
     let azimuth: Double?
+    /// Whether the pen is touching or hovering. Receivers that report hover always send
+    /// it; absent means the receiver only knows "tip up ends proximity" (iPad and older).
+    let inRange: Bool?
+    /// True while the pen is used as an eraser.
+    let eraser: Bool?
 
     private static var nextId: UInt64 = 0
 
-    init(type: InputEventType, x: Double = 0, y: Double = 0, keyCode: UInt16 = 0, deltaX: Double = 0, deltaY: Double = 0, eventId: UInt64? = nil, deviceName: String? = nil, clickCount: Int? = nil, pressure: Double? = nil, altitude: Double? = nil, azimuth: Double? = nil) {
+    init(type: InputEventType, x: Double = 0, y: Double = 0, keyCode: UInt16 = 0, deltaX: Double = 0, deltaY: Double = 0, eventId: UInt64? = nil, deviceName: String? = nil, clickCount: Int? = nil, pressure: Double? = nil, altitude: Double? = nil, azimuth: Double? = nil, inRange: Bool? = nil, eraser: Bool? = nil) {
         self.clickCount = clickCount
         self.pressure = pressure
         self.altitude = altitude
         self.azimuth = azimuth
+        self.inRange = inRange
+        self.eraser = eraser
         self.type = type
         self.x = x
         self.y = y
