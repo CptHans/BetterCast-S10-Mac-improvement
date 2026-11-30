@@ -452,6 +452,16 @@ class VideoDecoder {
                 MediaCodec.createDecoderByType(mime)
             }
             created = decoder
+            // Vendor tuning keys differ per chip family (QTI, MediaTek, Exynos), and a
+            // key the codec doesn't know is silently ignored. Log what this codec
+            // actually accepts so tuning is based on the device, not on guesses.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    Log.i(TAG, "Vendor params of ${decoder.name}: ${decoder.supportedVendorParameters.sorted()}")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not list vendor params of ${decoder.name}", e)
+                }
+            }
             decoder.configure(format, outputSurface, null, 0)
             decoder.start()
             if (!plain && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
