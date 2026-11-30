@@ -62,7 +62,9 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
             varying vec2 vTexCoord;
             void main() {
                 gl_Position = uMvp * vec4(aPosition, 0.0, 1.0);
-                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+                // Front-buffer space runs top-down like the view; the texture's origin is
+                // bottom-left (GL), so flip V or the picture is upside down.
+                vTexCoord = (uTexMatrix * vec4(aTexCoord.x, 1.0 - aTexCoord.y, 0.0, 1.0)).xy;
             }
         """.trimIndent()
 
