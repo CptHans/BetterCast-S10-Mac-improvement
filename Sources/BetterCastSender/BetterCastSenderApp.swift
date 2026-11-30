@@ -4431,10 +4431,31 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     /// devices` order is arbitrary, so prefer the one that is running a BetterCast
     /// receiver right now; fall back to the first.
     private func preferredUSBSerial(fromDevicesOutput output: String) -> String? {
-        let serials = output.components(separatedBy: "\n")
-            .filter(NetworkClient.isUSBDeviceLine)
-            .compactMap { $0.components(separatedBy: "\t").first }
-        return preferReceiverHost(serials, label: "ADB USB")
+        let lines = output.components(separatedBy: "\n").filter { $0.contains("\tdevice") }
+        let serial: (String) -> String? = { $0.components(separatedBy: "\t").first }
+        let usb = lines.filter(NetworkClient.isUSBDeviceLine).compactMap(serial)
+        // Wireless-debugging devices found over mDNS. Before the classification fix these
+        // silently counted as USB, and a tablet whose cable only charges has been
+        // streaming over them all along; keep that working, but only for a device that is
+        // actually running the receiver, and only when no cabled device is.
+        let tls = lines.filter { $0.contains("._adb-tls-connect.") }.compactMap(serial)
+        if let cabled = receiverHost(among: usb) {
+            LogManager.shared.log("ADB USB: using \(cabled) on the cable, which runs the receiver")
+            return cabled
+        }
+        if let wireless = receiverHost(among: tls) {
+            LogManager.shared.log("ADB USB: no cabled device runs the receiver; using \(wireless) over wireless debugging")
+            return wireless
+        }
+        return usb.first
+    }
+
+    /// The first device in `serials` that is running a BetterCast receiver.
+    private func receiverHost(among serials: [String]) -> String? {
+        serials.first { serial in
+            let r = runAdb(["-s", serial, "shell", "pidof"] + NetworkClient.receiverPackages)
+            return r.success && !r.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     /// Receiver builds that may be installed, in launch-preference order. The CM build
@@ -4445,10 +4466,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     /// Of several candidate devices, the one currently running a receiver, else the first.
     private func preferReceiverHost(_ serials: [String], label: String) -> String? {
         guard serials.count > 1 else { return serials.first }
-        let running = serials.first { serial in
-            let r = runAdb(["-s", serial, "shell", "pidof"] + NetworkClient.receiverPackages)
-            return r.success && !r.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        let running = receiverHost(among: serials)
         if let running { LogManager.shared.log("\(label): \(serials.count) devices; using \(running), which runs the receiver") }
         return running ?? serials.first
     }
