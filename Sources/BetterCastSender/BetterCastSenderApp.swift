@@ -6445,6 +6445,14 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // to 8K, so oversized pipelines are promoted rather than left to fail — which is
         // also why TargetBridge-class 5K streaming effectively requires HEVC.
         var resolvedCodec = codecFor(serviceName: serviceName)
+        // Wired Android runs HEVC unless the user pinned a codec for this device. The
+        // low-latency wired path (AVE, the 2-frame gate) is HEVC-only, and H.264 from
+        // VideoToolbox doesn't advertise zero reordering, so MediaTek decoders hold ~3
+        // frames: measured on the Tab S10 Ultra as 85 ms decoder dwell vs 9.6 ms for HEVC.
+        if isWiredAndroid && codecOverrides[serviceName] == nil && resolvedCodec != .hevc {
+            resolvedCodec = .hevc
+            LogManager.shared.log("Sender: wired Android \(serviceName) defaults to H.265 for the low-latency path")
+        }
         if resolvedCodec == .hevc && pipelines[connectionId]?.receiverLacksHEVC == true
             && max(captureWidth, captureHeight) <= 4096 {
             resolvedCodec = .h264

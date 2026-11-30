@@ -5,13 +5,53 @@ class LogManager: ObservableObject {
     @Published var logs: [String] = []
 
     func log(_ message: String) {
+        let now = Date()
         DispatchQueue.main.async {
-            let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+            let timestamp = DateFormatter.localizedString(from: now, dateStyle: .none, timeStyle: .medium)
             self.logs.append("[\(timestamp)] \(message)")
             if self.logs.count > 200 {
                 self.logs.removeFirst()
             }
             print(message)
+        }
+        fileQueue.async { self.appendToFile(message, at: now) }
+    }
+
+    // CM fork: the in-app log keeps only 200 lines and dies with the app, which made the
+    // per-second pipeline stats impossible to compare across runs. Mirror every line to
+    // ~/Library/Logs/BetterCast/sender.log (rolled to sender.1.log at 5 MB).
+    private let fileQueue = DispatchQueue(label: "bettercast.logfile", qos: .utility)
+    private var fileHandle: FileHandle?
+    private let maxFileBytes: UInt64 = 5 * 1024 * 1024
+    private lazy var fileURL: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/BetterCast", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("sender.log")
+    }()
+    private let fileStamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    private func appendToFile(_ message: String, at date: Date) {
+        if fileHandle == nil {
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            }
+            fileHandle = try? FileHandle(forWritingTo: fileURL)
+            _ = try? fileHandle?.seekToEnd()
+        }
+        guard let handle = fileHandle,
+              let data = "\(fileStamp.string(from: date)) \(message)\n".data(using: .utf8) else { return }
+        try? handle.write(contentsOf: data)
+        if let size = try? handle.offset(), size > maxFileBytes {
+            try? handle.close()
+            fileHandle = nil
+            let rolled = fileURL.deletingLastPathComponent().appendingPathComponent("sender.1.log")
+            try? FileManager.default.removeItem(at: rolled)
+            try? FileManager.default.moveItem(at: fileURL, to: rolled)
         }
     }
 }
