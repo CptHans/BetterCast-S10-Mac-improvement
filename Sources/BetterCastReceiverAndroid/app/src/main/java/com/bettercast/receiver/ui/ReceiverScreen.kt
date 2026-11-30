@@ -734,10 +734,21 @@ private fun ConnectedView(
  * is null, so this is always false there. API 29 is the floor for
  * [androidx.graphics.lowlatency.GLFrontBufferedRenderer].
  */
+/**
+ * Front-buffered video is the default wherever the GPU/display offer front-buffer layers:
+ * on the Tab S10 Ultra it skips SurfaceFlinger's ~21 ms queue (decoded → on screen) and
+ * felt clearly faster with no visible tearing. Debug builds can opt out for A/B tests by
+ * creating files/bc_frontbuffer_off.
+ */
 private fun frontBufferRequested(): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-    val dir = FrameDump.dir ?: return false
-    return File(dir, "bc_frontbuffer").exists()
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+    FrameDump.dir?.let { if (File(it, "bc_frontbuffer_off").exists()) return false }
+    val usage = android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or
+        android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
+        android.hardware.HardwareBuffer.USAGE_FRONT_BUFFER
+    return android.hardware.HardwareBuffer.isSupported(
+        16, 16, android.hardware.HardwareBuffer.RGBA_8888, 1, usage
+    )
 }
 
 /**
