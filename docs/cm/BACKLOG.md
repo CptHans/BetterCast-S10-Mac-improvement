@@ -25,6 +25,11 @@ estimated ~30 ms glass to glass.
   stops delivering (25 fps repeats) — unusable. Keep the defaults. Each variant switch rebuilds the virtual
   display and reshuffles the user's screens (locked the Mac once) — never run A/B while the user works.
 
+- **Tab display stage measured** (SurfaceFlinger --latency, video layer on HWC overlay): decoded→on-screen
+  ~22 ms (≈2.6 refreshes; panel presentation deadline 11.3 ms at 120 Hz). CM Notch overlay off: no change.
+  Receiver UI window: not redrawing while streaming. Explicit "now" present time: 21.0 vs 22.2 ms (adopted).
+  Revised end-to-end estimate ≈ 9 encode + 0.5 USB + 9 decode + 21 display ≈ 40 ms (+ Mac compositor frame).
+
 ## Latency ideas, measure first
 1. Measure the adb forward tunnel cost (RTT + jitter at 50 Mbps) on the cable. If significant, try USB
    tethering (plain network over USB), then Android Open Accessory (custom raw USB channel) as the lean option.
