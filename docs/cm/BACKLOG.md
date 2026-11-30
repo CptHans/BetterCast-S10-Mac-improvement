@@ -10,6 +10,15 @@ estimated ~30 ms glass to glass.
   macOS cursor, NOT drawn locally (would look wrong).
 - Verify tilt direction (`StylusMath.azimuthFromOrientation`) with a tilt brush.
 
+## Results 2026-11-30 (evening)
+- Mac split (1440x900→2960x1848, AVE HEVC): SCK delivery ~0.6–1.6 ms, encode-queue ~0.05 ms, **AVE encode ~8–9 ms**.
+- Tab decode benchmark (29-frame sample): decoder latency ~7.5 ms/frame, throughput 335 fps; display adds ~nothing.
+- USB tethering: impossible (Samsung RNDIS only; no NCM; macOS has no RNDIS driver).
+- **Custom AOA tunnel works** (docs/cm/AOA.md v2): link RTT 0.5–1.1 ms vs adb 4.1 idle / 7.6 loaded (p99 21 ms);
+  0 resyncs, 0 invalid frames. Enabled with `defaults write com.bettercast.sender cm.transport.aoa -bool true`.
+  Bugs fixed on the way: COM double pointer, double plugin release, SEND_STRING index in wIndex, ZLP read as EOF
+  by Android, OUT buffer lifetime, IOBufferMutableData setLength crash, tunnel stopped on activity recreation.
+
 ## Latency ideas, measure first
 1. Measure the adb forward tunnel cost (RTT + jitter at 50 Mbps) on the cable. If significant, try USB
    tethering (plain network over USB), then Android Open Accessory (custom raw USB channel) as the lean option.
