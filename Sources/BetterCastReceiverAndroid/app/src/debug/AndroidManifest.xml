@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug-only additions: a benchmark activity that replays a captured dump through the
+  same decoder the live path uses, and a tiny provider that hands FrameDump the app's
+  filesDir so the main source set needs no Context plumbing.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application android:largeHeap="true">
+
+        <provider
+            android:name=".bench.FilesDirProvider"
+            android:authorities="${applicationId}.benchinit"
+            android:exported="false" />
+
+        <activity
+            android:name=".bench.DecodeBenchActivity"
+            android:exported="true"
+            android:label="BC Decode Bench"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
+            android:screenOrientation="fullUser"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+    </application>
+
+</manifest>

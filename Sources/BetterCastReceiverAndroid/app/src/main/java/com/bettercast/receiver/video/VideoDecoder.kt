@@ -155,6 +155,7 @@ class VideoDecoder {
     private var receiveCount = 0L
 
     fun onFrameData(frameData: ByteArray) {
+        FrameDump.record(frameData)
         receiveCount++
         if (frameData.size < 12) {
             Log.w(TAG, "Frame too small: ${frameData.size} bytes")
