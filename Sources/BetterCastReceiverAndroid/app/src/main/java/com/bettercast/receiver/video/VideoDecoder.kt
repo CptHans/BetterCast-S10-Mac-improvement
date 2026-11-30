@@ -689,7 +689,10 @@ class VideoDecoder {
                                 dwellTotalUs += dwellUs
                                 dwellMaxUs = maxOf(dwellMaxUs, dwellUs)
                             }
-                            decoder.releaseOutputBuffer(outputIndex, true)
+                            // An explicit "now" present time instead of the default (frame PTS):
+                            // measured on the Tab S10 Ultra, decoded→on-screen median 21.0 vs 22.2 ms
+                            // with the same p90 and frame rate. Small, but free.
+                            decoder.releaseOutputBuffer(outputIndex, System.nanoTime())
                             framesRendered.incrementAndGet()
                             lastRenderNs = System.nanoTime()
                         }
