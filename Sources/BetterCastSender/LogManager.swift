@@ -14,7 +14,9 @@ class LogManager: ObservableObject {
             }
             print(message)
         }
-        fileQueue.async { self.appendToFile(message, at: now) }
+        // Synchronous on purpose: the lines right before a crash are the ones that matter,
+        // and an async write lost them (AOA switch failure, 2026-11-30). Writes are tiny.
+        fileQueue.sync { self.appendToFile(message, at: now) }
     }
 
     // CM fork: the in-app log keeps only 200 lines and dies with the app, which made the

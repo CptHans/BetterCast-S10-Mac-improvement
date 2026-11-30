@@ -664,7 +664,8 @@ final class AOATunnel {
         }
         guard queried == kIOReturnSuccess, let dev = device, let vtable = dev.pointee?.pointee else {
             LogManager.shared.log(String(format: "AOA: IOUSBDeviceInterface unavailable (0x%08X)", UInt32(bitPattern: queried)))
-            _ = plug.pointee.Release(plugin)
+            // IODestroyPlugInInterface releases the plugin; calling Release first as well
+            // freed it twice and crashed in cleanup.
             IODestroyPlugInInterface(plugin)
             return false
         }
@@ -683,7 +684,8 @@ final class AOATunnel {
                 _ = vtable.USBDeviceClose(dev)
             }
             _ = vtable.Release(dev)
-            _ = plug.pointee.Release(plugin)
+            // IODestroyPlugInInterface releases the plugin; calling Release first as well
+            // freed it twice and crashed in cleanup.
             IODestroyPlugInInterface(plugin)
         }
 
