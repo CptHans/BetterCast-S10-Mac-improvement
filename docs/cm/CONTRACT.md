@@ -55,3 +55,23 @@ Mac behaviour (implemented on the Mac side, listed so Android knows what to expe
 - Every stylus event → CGEvent mouse event, subtype tabletPoint, with `.mouseEventPressure`, `.tabletEventPointPressure`, `.tabletEventPointButtons` (1 while tip down, 2 while right/side, 0 hovering), tilt X/Y, device id. `clickCount` → `.mouseEventClickState`.
 - `inRange == false` → proximity EXIT. Connection closed → release held buttons and EXIT.
 - Finger events (no `pressure`) are unchanged. Android is responsible for palm rejection.
+
+## 4. Native trackpad gestures: magnify + rotate (2026-12-01)
+
+Android → Mac, existing `scrollWheel` InputEvents (type 7) with a new optional field:
+
+| field | type | meaning |
+|---|---|---|
+| `phase` | Int | 1 began, 2 changed, 4 ended, 8 cancelled. **Presence marks a native gesture.** |
+
+- `keyCode 1` + `phase` = **magnify**: `deltaY` = magnification delta for this step (scaleFactor − 1, e.g. 0.02 = +2 %), 0 on began/ended.
+- `keyCode 2` + `phase` = **rotate**: `deltaX` = rotation delta in **degrees, counter-clockwise positive** (macOS convention), 0 on began/ended.
+- `x`, `y` = normalized gesture centroid (both fingers) on every event.
+- One gesture at a time per connection; a gesture is ended (or cancelled) before another begins.
+- Without `phase` (older receivers) the Mac keeps the legacy mapping (keyCode 1 → ⌘+scroll, 2 → ⌃+horizontal scroll).
+
+Mac: on `began` it moves the pointer to the centroid (so the window under the fingers receives the gesture), then posts
+CGEvent type 29 gesture events exactly like CMST CC's TrackpadInjector (`/Users/captainhans/Projects/CMST CC/mac/CMSTCC/Sources/TrackpadInjector.swift`,
+`magnify(delta:phase:)` and `rotate(degrees:phase:)`, phase values 1/2/4/8). Android recognises: pinch (|scale − 1| beyond a threshold),
+rotation (|angle| ≥ 8° accumulated), or two-finger scroll (translation first) — whichever crosses its threshold first owns the gesture
+until all fingers lift; the others are suppressed for that gesture.
