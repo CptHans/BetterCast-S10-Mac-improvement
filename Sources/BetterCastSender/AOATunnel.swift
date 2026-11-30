@@ -41,13 +41,112 @@ private let aoaDeviceInterfaceUUID = CFUUIDCreateFromString(nil, "5C8187D0-9EF3-
 /// `kIOMessageServiceIsTerminated` is a macro; its value is iokit_common_msg(0x010).
 private let aoaServiceTerminatedMessage: UInt32 = 0xE000_0010
 
-/// One frame on the bulk pipes: [1 byte type][4 bytes BE length][payload].
-private enum AOAFrameType: UInt8 {
+/// One frame on the bulk pipes: [0xBC magic][type][4 bytes BE length][payload].
+enum AOAFrameType: UInt8 {
     case open = 0x01
     case data = 0x02
     case close = 0x03
     case ping = 0x04
     case pong = 0x05
+    case hello = 0x06
+}
+
+/// Resynchronising frame parser for the inbound bulk stream.
+///
+/// The Tab can start reading (or writing) in the middle of a message, so the
+/// parser never treats a bad header as fatal: it drops one byte, rescans, and
+/// reports how many bytes the episode skipped. A header is valid only with the
+/// 0xBC magic, a known type, and a length that fits the type.
+struct AOAFrameParser {
+
+    struct Frame {
+        let type: AOAFrameType
+        let payload: Data
+    }
+
+    /// First header byte of every v2 frame.
+    static let magic: UInt8 = 0xBC
+    static let headerSize = 6
+    /// Largest DATA payload that fits one accessory request (6 + 16 378 = 16 384).
+    static let maxDataPayload = 16_378
+
+    /// Bytes not yet consumed, starting at `cursor`. Compacted on append.
+    private var buffer: [UInt8] = []
+    private var cursor = 0
+    private var skipped = 0
+
+    var bufferedByteCount: Int { buffer.count - cursor }
+
+    mutating func reset() {
+        buffer.removeAll(keepingCapacity: true)
+        cursor = 0
+        skipped = 0
+    }
+
+    mutating func append(_ bytes: Data) {
+        compact()
+        buffer.append(contentsOf: bytes)
+    }
+
+    mutating func append(_ bytes: UnsafeRawBufferPointer) {
+        compact()
+        buffer.append(contentsOf: bytes)
+    }
+
+    /// Returns the next complete frame, or nil when more bytes are needed.
+    /// Invalid bytes are dropped one at a time and counted for `takeSkippedBytes`.
+    mutating func next() -> Frame? {
+        while true {
+            let available = buffer.count - cursor
+            guard available >= Self.headerSize else { return nil }
+
+            let typeByte = buffer[cursor + 1]
+            let length = (Int(buffer[cursor + 2]) << 24)
+                | (Int(buffer[cursor + 3]) << 16)
+                | (Int(buffer[cursor + 4]) << 8)
+                | Int(buffer[cursor + 5])
+
+            guard buffer[cursor] == Self.magic,
+                  let type = AOAFrameType(rawValue: typeByte),
+                  Self.isValid(length: length, for: type) else {
+                cursor += 1
+                skipped += 1
+                continue
+            }
+            guard available >= Self.headerSize + length else { return nil }
+
+            let start = cursor + Self.headerSize
+            let payload = Data(buffer[start..<(start + length)])
+            cursor = start + length
+            return Frame(type: type, payload: payload)
+        }
+    }
+
+    /// Bytes dropped since the last call; zero afterwards. One call per resync
+    /// episode, made once a valid frame has been parsed.
+    mutating func takeSkippedBytes() -> Int {
+        let count = skipped
+        skipped = 0
+        return count
+    }
+
+    static func isValid(length: Int, for type: AOAFrameType) -> Bool {
+        switch type {
+        case .open, .close, .hello:
+            return length == 0
+        case .ping, .pong:
+            return length == 8
+        case .data:
+            return length >= 1 && length <= maxDataPayload
+        }
+    }
+
+    private mutating func compact() {
+        if cursor > 0 {
+            buffer.removeFirst(cursor)
+            cursor = 0
+        }
+    }
 }
 
 /// Matching-notification callback; C function pointers cannot capture context.
@@ -81,12 +180,16 @@ final class AOATunnel {
     /// Serial the accessory reports after the mode switch (SEND_STRING index 5).
     static let accessorySerial = "bc-aoa-1"
 
-    /// Largest DATA payload that fits one accessory request.
-    private static let maxDataPayload = 16_379
+    /// Largest DATA payload that fits one accessory request (6-byte header).
+    private static let maxDataPayload = AOAFrameParser.maxDataPayload
     private static let inboundTransferSize = 16_384
     private static let maxOutTransfersInFlight = 2
     private static let maxPendingClientWrites = 8
     private static let startupTimeout: TimeInterval = 8
+    /// Client bytes held while waiting for the Tab's HELLO.
+    private static let maxBufferedClientData = 4 * 1_048_576
+    private static let fastPingInterval: TimeInterval = 0.5
+    private static let slowPingInterval: TimeInterval = 2
 
     // MARK: - State (guarded by `lock`)
 
@@ -103,8 +206,11 @@ final class AOATunnel {
     private var outboundMaxPacket = 512
 
     private var pingTimer: DispatchSourceTimer?
-    private var lastOutboundNs: UInt64 = 0
     private var lastRTTLogNs: UInt64 = 0
+
+    /// True once a HELLO arrived since the interface was (re)opened. Until then
+    /// no OPEN/DATA may go out and client bytes are buffered.
+    private var helloReceived = false
 
     /// Re-enumeration wait state, used by the matching-notification callback.
     private var waitSemaphore: DispatchSemaphore?
@@ -140,7 +246,13 @@ final class AOATunnel {
     private var sendClosed = true
 
     /// Accumulates the framed byte stream from USB across transfer boundaries.
-    private var inboundBuffer: [UInt8] = []
+    private var parser = AOAFrameParser()
+
+    /// Client bytes held until the HELLO handshake completes. Only touched on
+    /// `outQueue`, which also serialises the OPEN + flush.
+    private var pendingClientData = Data()
+    /// Client the session was last opened for; accept must not send a second OPEN.
+    private var openedClient: NWConnection?
 
     private init() {
         controlQueue.setSpecific(key: controlKey, value: 1)
@@ -212,6 +324,7 @@ final class AOATunnel {
         generation += 1
         running = false
         ready = false
+        helloReceived = false
         let timer = pingTimer
         pingTimer = nil
         let activeListener = listener
@@ -252,7 +365,11 @@ final class AOATunnel {
         sendCondition.broadcast()
         sendCondition.unlock()
 
-        inQueue.async { self.inboundBuffer.removeAll(keepingCapacity: true) }
+        inQueue.async { self.parser.reset() }
+        outQueue.async {
+            self.openedClient = nil
+            self.pendingClientData.removeAll(keepingCapacity: true)
+        }
 
         if wasActive {
             LogManager.shared.log("AOA: torn down (\(reason))")
@@ -352,7 +469,13 @@ final class AOATunnel {
         outboundPipe = pipes.outPipe
         outboundMaxPacket = pipes.maxPacketSize
         running = true
+        helloReceived = false
         lock.unlock()
+
+        outQueue.async {
+            self.openedClient = nil
+            self.pendingClientData.removeAll(keepingCapacity: true)
+        }
 
         outCondition.lock()
         outClosed = false
@@ -934,14 +1057,19 @@ final class AOATunnel {
             previous.cancel()
         }
 
-        inQueue.async { self.inboundBuffer.removeAll(keepingCapacity: true) }
+        inQueue.async { self.parser.reset() }
+        outQueue.async {
+            self.openedClient = nil
+            self.pendingClientData.removeAll(keepingCapacity: true)
+        }
 
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
             switch state {
             case .ready:
                 LogManager.shared.log("AOA: local client connected")
-                self.sendFrame(.open)
+                // OPEN only after the handshake; until then the data is buffered.
+                self.outQueue.async { self.openSession() }
                 self.receive(from: connection)
             case .failed(let error):
                 LogManager.shared.log("AOA: local client failed — \(error)")
@@ -974,7 +1102,11 @@ final class AOATunnel {
         guard takeClientIfCurrent(connection) else { return }
         LogManager.shared.log("AOA: local client disconnected")
         sendFrame(.close)
-        inQueue.async { self.inboundBuffer.removeAll(keepingCapacity: true) }
+        inQueue.async { self.parser.reset() }
+        outQueue.async {
+            self.openedClient = nil
+            self.pendingClientData.removeAll(keepingCapacity: true)
+        }
     }
 
     // MARK: - Local client → USB
@@ -988,12 +1120,19 @@ final class AOATunnel {
 
             if let data, !data.isEmpty {
                 guard self.currentClient() === connection else { return }
-                let frame = Self.encode(.data, payload: data)
                 // Synchronous hop onto the OUT queue: the receive is only
-                // re-armed after the frame is queued, so a slow USB link
-                // backpressures the local TCP connection instead of buffering
-                // the whole stream in memory.
-                self.outQueue.sync { self.writeFrame(frame) }
+                // re-armed after the frame is queued (or buffered), so a slow
+                // USB link backpressures the local TCP connection instead of
+                // buffering the whole stream in memory. Before the HELLO
+                // handshake the bytes are held, up to 4 MB.
+                let overflow = self.outQueue.sync {
+                    self.enqueueClientData(data, from: connection)
+                }
+                if overflow {
+                    LogManager.shared.log("AOA: client buffer overflow (4 MB) — dropping the local client")
+                    connection.cancel()
+                    return
+                }
             }
 
             if isComplete || error != nil {
@@ -1010,6 +1149,72 @@ final class AOATunnel {
     private func sendFrame(_ type: AOAFrameType, payload: Data = Data()) {
         let frame = Self.encode(type, payload: payload)
         outQueue.async { [weak self] in self?.writeFrame(frame) }
+    }
+
+    // MARK: - HELLO handshake
+
+    /// Runs on `outQueue`. Holds client bytes until HELLO, then never lets DATA
+    /// overtake the OPEN that starts the session.
+    private func enqueueClientData(_ data: Data, from connection: NWConnection) -> Bool {
+        lock.lock()
+        let hello = helloReceived
+        lock.unlock()
+
+        if hello, openedClient === connection {
+            writeFrame(Self.encode(.data, payload: data))
+            return false
+        }
+
+        guard pendingClientData.count + data.count <= Self.maxBufferedClientData else {
+            pendingClientData.removeAll(keepingCapacity: true)
+            return true
+        }
+        pendingClientData.append(data)
+        return false
+    }
+
+    /// Runs on `outQueue`. Sends OPEN (once per client, or whenever HELLO asks
+    /// for a fresh session) followed by everything buffered before the HELLO.
+    private func openSession(force: Bool = false) {
+        guard let connection = currentClient() else { return }
+        lock.lock()
+        let hello = helloReceived
+        lock.unlock()
+        guard hello else { return }
+        if !force, openedClient === connection { return }
+
+        openedClient = connection
+        writeFrame(Self.encode(.open))
+
+        let buffered = pendingClientData
+        pendingClientData.removeAll(keepingCapacity: true)
+        var offset = buffered.startIndex
+        while offset < buffered.endIndex {
+            let end = buffered.index(
+                offset,
+                offsetBy: min(Self.maxDataPayload, buffered.distance(from: offset, to: buffered.endIndex))
+            )
+            writeFrame(Self.encode(.data, payload: buffered[offset..<end]))
+            offset = end
+        }
+    }
+
+    private func handleHello() {
+        LogManager.shared.log("AOA: HELLO from Tab")
+        lock.lock()
+        let first = !helloReceived
+        helloReceived = true
+        lock.unlock()
+
+        if first {
+            // Contract: 500 ms until the first HELLO, then 2 s.
+            lock.lock()
+            let timer = pingTimer
+            lock.unlock()
+            timer?.schedule(deadline: .now() + Self.slowPingInterval, repeating: Self.slowPingInterval)
+        }
+
+        outQueue.async { [weak self] in self?.openSession(force: true) }
     }
 
     /// Runs on `outQueue` only. Blocks while two transfers are in flight.
@@ -1035,8 +1240,6 @@ final class AOATunnel {
             LogManager.shared.log("AOA: OUT enqueue failed — \(error)")
             return
         }
-
-        noteOutboundActivity()
 
         // A transfer whose length is an exact multiple of the endpoint's max
         // packet size is only seen by the device once a short/zero packet
@@ -1076,13 +1279,6 @@ final class AOATunnel {
         if outInFlight > 0 { outInFlight -= 1 }
         outCondition.broadcast()
         outCondition.unlock()
-    }
-
-    private func noteOutboundActivity() {
-        let now = DispatchTime.now().uptimeNanoseconds
-        lock.lock()
-        lastOutboundNs = now
-        lock.unlock()
     }
 
     // MARK: - USB → local client
@@ -1127,7 +1323,7 @@ final class AOATunnel {
         guard isRunning else { return }
 
         if count > 0 {
-            inboundBuffer.append(contentsOf: UnsafeRawBufferPointer(start: buffer.bytes, count: count))
+            parser.append(UnsafeRawBufferPointer(start: buffer.bytes, count: count))
             processInboundFrames()
         }
 
@@ -1137,37 +1333,23 @@ final class AOATunnel {
         }
     }
 
-    /// Runs on `inQueue`.
+    /// Runs on `inQueue`. Framing errors resync in place; they never tear the
+    /// link down.
     private func processInboundFrames() {
-        while inboundBuffer.count >= 5 {
-            let type = inboundBuffer[0]
-            let length = (Int(inboundBuffer[1]) << 24)
-                | (Int(inboundBuffer[2]) << 16)
-                | (Int(inboundBuffer[3]) << 8)
-                | Int(inboundBuffer[4])
-
-            guard length >= 0, length <= 1 << 20 else {
-                LogManager.shared.log("AOA: bad frame length \(length) — dropping the stream buffer")
-                inboundBuffer.removeAll(keepingCapacity: true)
-                return
+        while let frame = parser.next() {
+            let skipped = parser.takeSkippedBytes()
+            if skipped > 0 {
+                LogManager.shared.log("AOA: resynced after \(skipped) bytes")
             }
-            guard inboundBuffer.count >= 5 + length else { return }
-
-            let start = 5
-            let payload = Data(inboundBuffer[start..<(start + length)])
-            inboundBuffer.removeFirst(5 + length)
-            handleFrame(type: type, payload: payload)
+            handleFrame(frame)
         }
     }
 
     /// Runs on `inQueue`.
-    private func handleFrame(type: UInt8, payload: Data) {
-        guard let frameType = AOAFrameType(rawValue: type) else {
-            LogManager.shared.log("AOA: dropping unknown frame type \(type)")
-            return
-        }
+    private func handleFrame(_ frame: AOAFrameParser.Frame) {
+        let payload = frame.payload
 
-        switch frameType {
+        switch frame.type {
         case .data:
             guard let connection = currentClient() else { return }
             guard acquireSendSlot() else { return }
@@ -1185,13 +1367,16 @@ final class AOATunnel {
             client = nil
             lock.unlock()
             connection?.cancel()
-            inboundBuffer.removeAll(keepingCapacity: true)
+            parser.reset()
 
         case .ping:
             sendFrame(.pong, payload: payload)
 
         case .pong:
             handlePong(payload)
+
+        case .hello:
+            handleHello()
 
         case .open:
             LogManager.shared.log("AOA: unexpected OPEN from the accessory — ignoring")
@@ -1220,9 +1405,14 @@ final class AOATunnel {
 
     private func startPingTimer() {
         let timer = DispatchSource.makeTimerSource(queue: pingQueue)
-        timer.schedule(deadline: .now() + 2, repeating: 2)
+        // The Tab answers a PING with HELLO while it has no session, so the
+        // fast cadence is also the recovery poll until the handshake lands.
+        timer.schedule(
+            deadline: .now() + Self.fastPingInterval,
+            repeating: Self.fastPingInterval
+        )
         timer.setEventHandler { [weak self] in
-            self?.sendPingIfIdle()
+            self?.pingTick()
         }
         lock.lock()
         guard running else {
@@ -1235,14 +1425,21 @@ final class AOATunnel {
         timer.resume()
     }
 
-    private func sendPingIfIdle() {
+    private func pingTick() {
         guard isRunning else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        lock.lock()
-        let idle = now &- lastOutboundNs >= 1_500_000_000
-        lock.unlock()
-        guard idle else { return }
         sendPing()
+
+        // Contract: 500 ms until the first HELLO, then every 2 s.
+        lock.lock()
+        let hello = helloReceived
+        let timer = pingTimer
+        lock.unlock()
+        if hello {
+            timer?.schedule(
+                deadline: .now() + Self.slowPingInterval,
+                repeating: Self.slowPingInterval
+            )
+        }
     }
 
     private func sendPing() {
@@ -1281,9 +1478,10 @@ final class AOATunnel {
 
     // MARK: - Framing
 
-    private static func encode(_ type: AOAFrameType, payload: Data) -> Data {
+    private static func encode(_ type: AOAFrameType, payload: Data = Data()) -> Data {
         let length = UInt32(payload.count)
-        var frame = Data(capacity: 5 + payload.count)
+        var frame = Data(capacity: AOAFrameParser.headerSize + payload.count)
+        frame.append(AOAFrameParser.magic)
         frame.append(type.rawValue)
         frame.append(UInt8((length >> 24) & 0xFF))
         frame.append(UInt8((length >> 16) & 0xFF))
