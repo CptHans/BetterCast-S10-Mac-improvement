@@ -948,24 +948,16 @@ final class AOATunnel {
         )
     }
 
-    /// I/O buffers for IOUSBHostPipe must come from the interface's allocator.
+    /// Plain heap buffers. What matters is that each buffer stays referenced until its
+    /// transfer completes (the completion closures capture it); a temporary released
+    /// mid-transfer corrupted the stream. IOUSBHost's ioData(withCapacity:) buffers have a
+    /// fixed length and threw on setLength, crashing on connect.
     private func usbBuffer(capacity: Int) -> NSMutableData? {
-        lock.lock()
-        let iface = hostInterface
-        lock.unlock()
-        guard let iface, let buffer = try? iface.ioData(withCapacity: capacity) else { return nil }
-        buffer.length = capacity
-        return buffer
+        NSMutableData(length: capacity)
     }
 
     private func usbBuffer(copying bytes: Data) -> NSMutableData? {
-        guard let buffer = usbBuffer(capacity: bytes.count) else { return nil }
-        bytes.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                buffer.replaceBytes(in: NSRange(location: 0, length: bytes.count), withBytes: base)
-            }
-        }
-        return buffer
+        NSMutableData(data: bytes)
     }
 
     private func currentOutboundPipe() -> IOUSBHostPipe? {
