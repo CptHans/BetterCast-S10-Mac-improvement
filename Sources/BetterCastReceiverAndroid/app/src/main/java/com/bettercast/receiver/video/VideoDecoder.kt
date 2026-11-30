@@ -48,7 +48,8 @@ class VideoDecoder {
     private var cachedPps: ByteArray? = null
     /// HEVC only — no H.264 equivalent.
     private var cachedVps: ByteArray? = null
-    private var hevcSpsInfo: HevcSpsParser.Info? = null
+    // Written under the decoder lock, read by the drain loop without it.
+    @Volatile private var hevcSpsInfo: HevcSpsParser.Info? = null
 
     /**
      * Which codec the sender is using, sniffed from the stream.
