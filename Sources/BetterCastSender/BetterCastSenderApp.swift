@@ -1473,6 +1473,16 @@ struct DetailPanelView: View {
                     InfoTip(text: "Auto picks the best rate per connection (60). 30 saves bandwidth and battery. 120 is experimental for high-refresh receivers; needs a strong link and doubles bandwidth. Hit Apply Settings (or reconnect) to take effect.")
                 }
 
+                HStack {
+                    Picker("Bit Depth", selection: $client.selectedBitDepth) {
+                        ForEach(ColorDepth.allCases) { depth in Text(depth.label).tag(depth) }
+                    }
+                    .disabled(client.hdrEnabled)
+                    InfoTip(text: "HEVC Main10 enables 10-bit capture; HDR selects it automatically. H.264 remains 8-bit.")
+                }
+                Toggle("Wide Color SDR", isOn: $client.wideColorGamut)
+                Toggle("HDR (BT.2020 PQ)", isOn: $client.hdrEnabled)
+
                 if client.isConnected {
                     LabeledContent("Transfer Speed") {
                         Text(client.transferRate)
@@ -3001,22 +3011,45 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
     @Published var connectedDisplays: [ConnectedDisplayInfo] = [] // Per-device display info
 
-    // Input event deduplication (receiver sends critical events 3x over UDP for reliability)
-    private var recentEventIds: Set<UInt64> = []
-    private var recentEventIdQueue: [UInt64] = [] // FIFO to cap set size
-    private let maxRecentEvents = 200
+    // Input event deduplication (receiver sends critical events 3x over UDP for reliability).
+    // Keyed per connection: event IDs are only unique within a receiver, and several
+    // receivers can share the network at once. Called from the per-connection NWConnection
+    // receive queues, so the state is lock-protected.
+    private struct EventDedupeKey: Hashable {
+        let connectionId: UUID
+        let eventId: UInt64
+    }
+    private var recentEventIds: Set<EventDedupeKey> = []
+    private var recentEventOrder: [UUID: [UInt64]] = [:] // per-connection FIFO to cap set size
+    private let recentEventsLock = NSLock()
+    private let maxRecentEventsPerConnection = 200
 
-    private func isDuplicateEvent(_ eventId: UInt64) -> Bool {
-        if recentEventIds.contains(eventId) {
+    private func isDuplicateEvent(_ eventId: UInt64, connectionId: UUID) -> Bool {
+        let key = EventDedupeKey(connectionId: connectionId, eventId: eventId)
+        recentEventsLock.lock()
+        defer { recentEventsLock.unlock() }
+        if recentEventIds.contains(key) {
             return true
         }
-        recentEventIds.insert(eventId)
-        recentEventIdQueue.append(eventId)
-        if recentEventIdQueue.count > maxRecentEvents {
-            let old = recentEventIdQueue.removeFirst()
-            recentEventIds.remove(old)
+        recentEventIds.insert(key)
+        var queue = recentEventOrder[connectionId] ?? []
+        queue.append(eventId)
+        if queue.count > maxRecentEventsPerConnection {
+            let old = queue.removeFirst()
+            recentEventIds.remove(EventDedupeKey(connectionId: connectionId, eventId: old))
         }
+        recentEventOrder[connectionId] = queue
         return false
+    }
+
+    /// Drop a vanished connection's dedupe history so the dictionaries cannot grow with
+    /// every reconnect.
+    private func forgetEventHistory(for connectionId: UUID) {
+        recentEventsLock.lock()
+        defer { recentEventsLock.unlock() }
+        recentEventOrder.removeValue(forKey: connectionId)?.forEach {
+            recentEventIds.remove(EventDedupeKey(connectionId: connectionId, eventId: $0))
+        }
     }
 
     // Fragmentation State
@@ -3047,6 +3080,9 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         static let manualHost = "setting.manualHost"
         static let manualPort = "setting.manualPort"
         static let fps = "setting.fps"
+        static let bitDepth = "setting.bitDepth"
+        static let wideColorGamut = "setting.wideColorGamut"
+        static let hdr = "setting.hdr"
         static let legacyCapture = "setting.legacyCapture"
         static let trustedInviteHosts = "setting.trustedInviteHosts"
     }
@@ -3199,6 +3235,25 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     /// 120 also creates the virtual display at 120Hz for receivers with high-refresh panels.
     @Published var selectedFPS: Int = (UserDefaults.standard.object(forKey: SettingsKey.fps) as? Int) ?? 0 {
         didSet { UserDefaults.standard.set(selectedFPS, forKey: SettingsKey.fps) }
+    }
+
+    /// 10-bit capture requires HEVC Main10; H.264 always stays 8-bit.
+    @Published var selectedBitDepth: ColorDepth = ColorDepth(rawValue: UserDefaults.standard.object(forKey: SettingsKey.bitDepth) as? Int ?? ColorDepth.eightBit.rawValue) ?? .eightBit {
+        didSet {
+            UserDefaults.standard.set(selectedBitDepth.rawValue, forKey: SettingsKey.bitDepth)
+            if hdrEnabled && selectedBitDepth != .tenBit { selectedBitDepth = .tenBit }
+        }
+    }
+    /// BT.2020 primaries with an SDR transfer function.
+    @Published var wideColorGamut: Bool = UserDefaults.standard.bool(forKey: SettingsKey.wideColorGamut) {
+        didSet { UserDefaults.standard.set(wideColorGamut, forKey: SettingsKey.wideColorGamut) }
+    }
+    /// HDR10 (BT.2020 PQ). Only supported by ARM Macs on macOS 15+; forces 10-bit HEVC.
+    @Published var hdrEnabled: Bool = UserDefaults.standard.bool(forKey: SettingsKey.hdr) {
+        didSet {
+            UserDefaults.standard.set(hdrEnabled, forKey: SettingsKey.hdr)
+            if hdrEnabled { selectedBitDepth = .tenBit }
+        }
     }
 
     // Manual Interface Toggle — default Auto so Windows/Linux/Android receivers work out of the box
@@ -5338,6 +5393,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // NWConnection graph per disconnect.
         pipeline.connection.stateUpdateHandler = nil
         InputHandler.shared.removeDisplayBounds(for: connectionId)
+        InputHandler.shared.connectionClosed(connectionId)
+        forgetEventHistory(for: connectionId)
 
         pipelines.removeValue(forKey: connectionId)
         connectedServices.removeAll { $0.name == pipeline.service.name }
@@ -5361,6 +5418,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             pipeline.connection.cancel()
             pipeline.connection.stateUpdateHandler = nil // Break self-retain cycle (see removeConnection)
             InputHandler.shared.removeDisplayBounds(for: id)
+            InputHandler.shared.connectionClosed(id)
+            forgetEventHistory(for: id)
         }
         pipelines.removeAll()
         connectedServices.removeAll()
@@ -5597,8 +5656,10 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             // 0.7/0.3 smoothing: reacts within ~3s, ignores single-second spikes.
             enc.smoothedBps = enc.smoothedBps * 0.7 + Double(enc.statsBytes) * 8.0 * 0.3
             let avgAge = enc.statsAgeCount > 0 ? enc.statsAgeSumMs / Double(enc.statsAgeCount) : 0
-            LogManager.shared.log(String(format: "Pipeline %@: %.1ffps, %.1fMbps, avg frame age: %.1fms, skipped: %d, target: %.1fMbps",
-                p.service.name, fps, mbps, avgAge, enc.adaptDrops, Double(enc.currentBitrate) / 1_000_000.0))
+            LogManager.shared.log(String(format: "Pipeline %@: %.1ffps, %.1fMbps, avg frame age: %.1fms, skipped: %d, target: %.1fMbps, in-flight: %d (max %d), src drops: %d, encoder: %@ (%@)",
+                p.service.name, fps, mbps, avgAge, enc.adaptDrops, Double(enc.currentBitrate) / 1_000_000.0,
+                enc.statsFramesInFlight, enc.statsMaxFramesInFlight, enc.statsSourceDrops,
+                enc.activeEncoderID ?? "unknown", enc.usesHardwareEncoder ? "hardware" : "software"))
             enc.statsFrames = 0
             enc.statsBytes = 0
             enc.statsAgeSumMs = 0
@@ -5801,35 +5862,26 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 let bodyLength = Int(length)
 
                 connection.receive(minimumIncompleteLength: bodyLength, maximumLength: bodyLength) { body, bodyContext, isComplete, error in
-                    // All pipelines access must happen on main thread to avoid dictionary races
+                    // Decode on the network queue. Plain input and trackpad shortcuts go
+                    // straight to InputHandler (which owns a serial queue) instead of
+                    // waiting behind main-thread work, so pen samples keep their timing.
+                    let event = body.flatMap { try? JSONDecoder().decode(InputEvent.self, from: $0) }
+                    if let event = event {
+                        if event.type != .command {
+                            if self?.isDuplicateEvent(event.eventId, connectionId: connectionId) == false {
+                                InputHandler.shared.handle(event: event, for: connectionId)
+                            }
+                        } else if event.keyCode >= 600 && event.keyCode <= 603 {
+                            if self?.isDuplicateEvent(event.eventId, connectionId: connectionId) == false {
+                                InputHandler.shared.postTrackpadShortcut(keyCode: event.keyCode)
+                            }
+                        }
+                    }
                     DispatchQueue.main.async {
                         // Update heartbeat
                         self?.pipelines[connectionId]?.lastHeartbeat = Date()
-
-                        if let body = body {
-                            if let event = try? JSONDecoder().decode(InputEvent.self, from: body) {
-                                if event.type == .command && event.keyCode == 888 {
-                                    // Heartbeat - ignore
-                                } else if event.type == .command && event.keyCode == 999 {
-                                    self?.pipelines[connectionId]?.videoEncoder?.forceKeyframe()
-                                } else if event.type == .command && event.keyCode == 777 {
-                                    // Screen info from receiver: deltaX=width, deltaY=height (pixels)
-                                    self?.handleScreenInfo(for: connectionId, width: Int(event.deltaX), height: Int(event.deltaY))
-                                } else if event.type == .command && event.keyCode == 776 {
-                                    // Decoder capabilities from receiver: deltaX=1 has H.265 hardware decode
-                                    self?.handleDecoderCapabilities(for: connectionId, hevcHardware: event.deltaX >= 0.5)
-                                } else if event.type == .command && event.keyCode == 770,
-                                          let name = event.deviceName,
-                                          !name.isEmpty {
-                                    self?.handleDeviceHello(connectionId: connectionId, deviceName: name)
-                                } else if event.type == .command && event.keyCode >= 600 && event.keyCode <= 603 {
-                                    if self?.isDuplicateEvent(event.eventId) == false {
-                                        InputHandler.shared.postTrackpadShortcut(keyCode: event.keyCode)
-                                    }
-                                } else if self?.isDuplicateEvent(event.eventId) == false {
-                                    InputHandler.shared.handle(event: event, for: connectionId)
-                                }
-                            }
+                        if let event = event, event.type == .command {
+                            self?.handleReceiverCommand(event, for: connectionId)
                         }
                     }
                     self?.receiveTCP(on: connection, connectionId: connectionId)
@@ -5857,38 +5909,48 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 return
             }
 
-            // All pipelines access must happen on main thread to avoid dictionary races
-            DispatchQueue.main.async {
-                self?.pipelines[connectionId]?.lastHeartbeat = Date()
-
-                if let content = content {
-                    if content.count > 4 {
-                        let body = content.subdata(in: 4..<content.count)
-                        if let event = try? JSONDecoder().decode(InputEvent.self, from: body) {
-                            if event.type == .command && event.keyCode == 888 {
-                                // Heartbeat - ignore
-                            } else if event.type == .command && event.keyCode == 999 {
-                                self?.pipelines[connectionId]?.videoEncoder?.forceKeyframe()
-                            } else if event.type == .command && event.keyCode == 777 {
-                                self?.handleScreenInfo(for: connectionId, width: Int(event.deltaX), height: Int(event.deltaY))
-                            } else if event.type == .command && event.keyCode == 776 {
-                                self?.handleDecoderCapabilities(for: connectionId, hevcHardware: event.deltaX >= 0.5)
-                            } else if event.type == .command && event.keyCode == 770,
-                                      let name = event.deviceName,
-                                      !name.isEmpty {
-                                self?.handleDeviceHello(connectionId: connectionId, deviceName: name)
-                            } else if event.type == .command && event.keyCode >= 600 && event.keyCode <= 603 {
-                                if self?.isDuplicateEvent(event.eventId) == false {
-                                    InputHandler.shared.postTrackpadShortcut(keyCode: event.keyCode)
-                                }
-                            } else if self?.isDuplicateEvent(event.eventId) == false {
-                                InputHandler.shared.handle(event: event, for: connectionId)
-                            }
-                        }
+            // Decode on the network queue. Plain input and trackpad shortcuts go straight
+            // to InputHandler's serial queue so they are not delayed by main-thread work.
+            var event: InputEvent? = nil
+            if let content = content, content.count > 4 {
+                event = try? JSONDecoder().decode(InputEvent.self, from: content.subdata(in: 4..<content.count))
+            }
+            if let event = event {
+                if event.type != .command {
+                    if self?.isDuplicateEvent(event.eventId, connectionId: connectionId) == false {
+                        InputHandler.shared.handle(event: event, for: connectionId)
+                    }
+                } else if event.keyCode >= 600 && event.keyCode <= 603 {
+                    if self?.isDuplicateEvent(event.eventId, connectionId: connectionId) == false {
+                        InputHandler.shared.postTrackpadShortcut(keyCode: event.keyCode)
                     }
                 }
             }
+            DispatchQueue.main.async {
+                self?.pipelines[connectionId]?.lastHeartbeat = Date()
+                if let event = event, event.type == .command {
+                    self?.handleReceiverCommand(event, for: connectionId)
+                }
+            }
             self?.receiveUDP(on: connection, connectionId: connectionId)
+        }
+    }
+
+    /// Pipeline-side receiver commands. These touch the pipeline dictionary, virtual
+    /// display or codec, so they stay on the main queue; plain input never comes here.
+    private func handleReceiverCommand(_ event: InputEvent, for connectionId: UUID) {
+        if event.keyCode == 888 {
+            // Heartbeat - ignore
+        } else if event.keyCode == 999 {
+            pipelines[connectionId]?.videoEncoder?.forceKeyframe()
+        } else if event.keyCode == 777 {
+            // Screen info from receiver: deltaX=width, deltaY=height (pixels)
+            handleScreenInfo(for: connectionId, width: Int(event.deltaX), height: Int(event.deltaY))
+        } else if event.keyCode == 776 {
+            // Decoder capabilities from receiver: deltaX=1 has H.265 hardware decode
+            handleDecoderCapabilities(for: connectionId, hevcHardware: event.deltaX >= 0.5)
+        } else if event.keyCode == 770, let name = event.deviceName, !name.isEmpty {
+            handleDeviceHello(connectionId: connectionId, deviceName: name)
         }
     }
     
@@ -6035,6 +6097,38 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         return registeredNativeSize(for: pipeline.service.name)
     }
 
+    /// True only for the Android receiver: the ADB synthetic names, an mDNS name that
+    /// says "android", or the model of the currently attached USB Android. Cabled iOS
+    /// over usbmux and the desktop receivers must never match, even though they too can
+    /// arrive on a loopback connection.
+    private func isAndroidReceiver(_ serviceName: String) -> Bool {
+        serviceName.lowercased().contains("android") || matchesAttachedAndroid(serviceName)
+    }
+
+    /// Android control packet on the video TCP stream: [4-byte BE length][0x03][UInt16 BE FPS].
+    /// Sent before the pipeline's first keyframe so the receiver can match its display mode
+    /// to the stream. UDP transports keep the receiver's default (see CONTRACT.md §1).
+    private func sendStreamFPSControl(_ fps: Int, for connectionId: UUID) {
+        guard let pipeline = pipelines[connectionId] else { return }
+        let useTCP = pipeline.forceTCP || connectionType != "UDP"
+        guard useTCP, isAndroidReceiver(pipeline.service.name) else { return }
+
+        var value = UInt16(max(1, min(fps, Int(UInt16.max)))).bigEndian
+        var payload = Data([0x03])
+        payload.append(Data(bytes: &value, count: 2))
+        var length = UInt32(payload.count).bigEndian
+        var packet = Data(bytes: &length, count: 4)
+        packet.append(payload)
+        // Same NWConnection and queue as video frames, so the packet lands before the
+        // first keyframe that follows it.
+        pipeline.connection.send(content: packet, completion: .contentProcessed { error in
+            if let error {
+                LogManager.shared.log("Sender: FPS control send error to \(pipeline.service.name): \(error)")
+            }
+        })
+        LogManager.shared.log("Sender: Stream FPS control \(fps) FPS → \(pipeline.service.name)")
+    }
+
     func startPipeline(for connectionId: UUID) {
         guard pipelines[connectionId] != nil else { return }
 
@@ -6058,6 +6152,18 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
 
         var targetDisplayID: CGDirectDisplayID? = nil
+
+        // HDR needs the 10-bit EDR path, which only exists on Apple silicon from macOS 15.
+        let hdrSupported: Bool
+        #if arch(arm64)
+        if #available(macOS 15.0, *) { hdrSupported = true } else { hdrSupported = false }
+        #else
+        hdrSupported = false
+        #endif
+        let effectiveHDR = hdrEnabled && hdrSupported
+        if hdrEnabled && !effectiveHDR {
+            LogManager.shared.log("Sender: HDR unavailable on this Mac; using SDR fallback")
+        }
 
         // Create virtual display if enabled
         if useVirtualDisplay {
@@ -6119,7 +6225,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 LogManager.shared.log("Sender: Text sizes for \(serviceName): \(pointModes.map(\.label).joined(separator: ", ")) pt")
             }
 
-            if let displayID = displayManager.createDisplay(resolution: resolution, refreshRate: selectedFPS >= 120 ? 120 : 60, pointModes: pointModes) {
+            if let displayID = displayManager.createDisplay(resolution: resolution, refreshRate: selectedFPS >= 120 ? 120 : 60, pointModes: pointModes, wideColorGamut: wideColorGamut || effectiveHDR, hdrEnabled: effectiveHDR) {
                 targetDisplayID = displayID
                 pipelines[connectionId]?.virtualDisplayManager = displayManager
                 holdPlacement(connectionId)
@@ -6200,6 +6306,10 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // Adaptive quality: P2P gets full, loopback (ADB) gets medium-high, infrastructure gets capped
         let isP2P = pipelines[connectionId]?.isP2P ?? false
         let isLoopback = pipelines[connectionId]?.isLoopback ?? false
+        let isWiFiADBPath = pipelines[connectionId]?.isWiFiADB ?? false
+        // A cable-attached iPhone/iPad is loopback too, but only an Android behind the
+        // local ADB tunnel gets the wired tuning (AVE encoder, deep in-flight queue).
+        let isWiredAndroid = isLoopback && !isWiFiADBPath && isAndroidReceiver(serviceName)
         var fps: Int
         let bitrate: Int
         let keyframeInterval: Double
@@ -6208,7 +6318,6 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             bitrate = selectedQuality.rawValue
             keyframeInterval = 10.0 // P2P is reliable, long interval is fine
         } else if isLoopback {
-            let isWiFiADB = pipelines[connectionId]?.isWiFiADB ?? false
             // A cable-attached iPhone or iPad is loopback too, but it is not ADB and the
             // ADB numbers do not apply. usbmuxd multiplexes over USB with fixed buffers
             // and drops the connection when it cannot keep up, rather than pushing back
@@ -6221,7 +6330,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 bitrate = min(selectedQuality.rawValue, 25_000_000)
                 keyframeInterval = 3.0
                 LogManager.shared.log("Sender: USB cable mode (iOS) — \(fps) FPS / \(bitrate / 1_000_000) Mbps / KF every 3s for \(serviceName) (picker says \(selectedQuality.rawValue / 1_000_000) Mbps, capped for usbmuxd)")
-            } else if isWiFiADB {
+            } else if isWiFiADBPath {
                 // WiFi ADB — receiver queues all frames (no drops), so 60fps is safe.
                 // Bitrate capped to fit WiFi bandwidth; shorter KF interval for faster recovery.
                 fps = 60
@@ -6267,8 +6376,9 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
 
         // User override from the Frame Rate setting (0 = Auto keeps the per-path value).
+        // P2P and WiFi ADB cannot carry 120; the picker still offers it for other links.
         if selectedFPS > 0 && selectedFPS != fps {
-            fps = selectedFPS
+            fps = (isP2P || isWiFiADBPath) ? min(selectedFPS, 60) : selectedFPS
             LogManager.shared.log("Sender: Frame rate override — \(fps) FPS (user setting)")
         }
 
@@ -6287,18 +6397,27 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             resolvedCodec = .hevc
             LogManager.shared.log("Sender: \(serviceName) at \(captureWidth)x\(captureHeight) exceeds H.264 encoder limits — using H.265")
         }
+        // HDR has no H.264 representation; it is signalled only by an HEVC Main10 stream.
+        if effectiveHDR && resolvedCodec != .hevc {
+            resolvedCodec = .hevc
+            LogManager.shared.log("Sender: HDR requires HEVC — encoding \(serviceName) as H.265")
+        }
         LogManager.shared.log("Sender: Pipeline \(serviceName): \(captureWidth)x\(captureHeight)\(hasReportedDims ? " (device)" : "") @ \(selectedQuality.name) [\(fps) FPS, \(resolvedCodec.displayName), P2P: \(isP2P)]")
 
-        // P2P: tight 0.1s rate limit window prevents AWDL buffer bloat.
-        // Loopback (ADB tunnel): USB has ~280Mbps headroom — a tight window made VideoToolbox
-        // silently drop frames during typing/cursor (changed frames briefly exceed the cap),
-        // starving the Android decoder (its fixed ~16-frame hold turns low fps into multi-second
-        // latency). Use a loose 1.0s window on USB so VT stops dropping. WiFi ADB is bandwidth-
-        // limited so it keeps the tight 0.25s window.
+        // P2P and wired USB use a tight 0.1s window to prevent transport buffer growth.
+        // The AVE encoder sustains the wired stream without the source drops the RTVC
+        // encoder showed; cabled iOS and everything else keep the loose 1.0s window.
+        // WiFi ADB keeps 0.25s to absorb radio jitter.
         // Infrastructure: loose 1.0s window lets the encoder handle burst scenes naturally.
-        let isWiFiADBPath = pipelines[connectionId]?.isWiFiADB ?? false
-        let rateLimitWindow: Double = isP2P ? 0.1 : (isLoopback ? (isWiFiADBPath ? 0.25 : 1.0) : 1.0)
-        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow, codec: resolvedCodec)
+        let rateLimitWindow: Double = (isP2P || isWiredAndroid) ? 0.1 : (isWiFiADBPath ? 0.25 : 1.0)
+        // H.264 has no 10-bit profile; HDR always runs Main10, otherwise the user's pick.
+        let encoderDepth: ColorDepth = resolvedCodec == .h264 ? .eightBit : (effectiveHDR ? .tenBit : selectedBitDepth)
+        // AVE is the low-latency hardware encoder. Only use it on wired 8-bit SDR HEVC;
+        // HDR/10-bit and the other transports take VideoToolbox's default selection.
+        let useAVE = isWiredAndroid && resolvedCodec == .hevc && !effectiveHDR && encoderDepth == .eightBit
+        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow, codec: resolvedCodec, colorDepth: encoderDepth, wideColorGamut: wideColorGamut, hdrEnabled: effectiveHDR, maximumFramesInFlight: isWiredAndroid ? 2 : nil, encoderID: useAVE ? "com.apple.videotoolbox.videoencoder.ave.hevc" : nil)
+        // Before the first frame, so Android can switch display mode in step with the keyframe.
+        sendStreamFPSControl(fps, for: connectionId)
         encoder.delegate = self
         // Set before the first frame, so a dimmed receiver does not flash at full
         // brightness for the second it takes the bounds poll to come round.
@@ -6339,13 +6458,24 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             targetDisplayID: targetDisplayID,
             width: captureWidth,
             height: captureHeight,
-            captureFPS: Int32(fps)
+            captureFPS: Int32(fps),
+            colorDepth: encoderDepth,
+            useNV12Capture: encoderDepth == .eightBit,
+            useDedicatedCaptureQueue: isWiredAndroid,
+            wideColorGamut: wideColorGamut,
+            hdrEnabled: effectiveHDR
         )
         let legacyForThisDevice = legacyCaptureFor(serviceName: serviceName)
-        recorder.useLegacyCapture = legacyForThisDevice
+        // CGDisplayStream is 8-bit BT.709 only, so it cannot carry the wide/HDR modes.
+        let effectiveLegacyCapture = legacyForThisDevice && !hdrEnabled && !wideColorGamut
+        if legacyForThisDevice && !effectiveLegacyCapture {
+            let reason = hdrEnabled ? "HDR" : "Wide Color SDR"
+            LogManager.shared.log("Sender: Compatibility Mode disabled for \(reason); LegacyDisplayCapture is 8-bit BT.709")
+        }
+        recorder.useLegacyCapture = effectiveLegacyCapture
         // Legacy capture (CGDisplayStream) doesn't support audio — disable it.
-        recorder.captureAudio = audioEnabled && !legacyForThisDevice
-        if audioEnabled && legacyForThisDevice {
+        recorder.captureAudio = audioEnabled && !effectiveLegacyCapture
+        if audioEnabled && effectiveLegacyCapture {
             // This used to happen silently, right after "Audio encoder created", which
             // made it look like audio was working when nothing was ever captured.
             LogManager.shared.log("Sender: Audio requested for \(serviceName) but Compatibility Mode is on — legacy capture carries no audio, so none will be sent")
