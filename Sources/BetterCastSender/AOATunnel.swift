@@ -739,8 +739,10 @@ final class AOATunnel {
             var request = IOUSBDeviceRequest()
             request.bmRequestType = AOARequest.vendorHostToDevice
             request.bRequest = AOARequest.sendString
-            request.wValue = UInt16(index)
-            request.wIndex = 0
+            // AOA puts the string slot in wIndex (wValue is 0). With the slot in wValue every
+            // string overwrote slot 0 and Android refused the accessory (no manufacturer/model).
+            request.wValue = 0
+            request.wIndex = UInt16(index)
             request.wLength = UInt16(payload.count)
 
             let result = send(request, data)
