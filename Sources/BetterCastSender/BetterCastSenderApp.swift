@@ -5724,8 +5724,9 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             // 0.7/0.3 smoothing: reacts within ~3s, ignores single-second spikes.
             enc.smoothedBps = enc.smoothedBps * 0.7 + Double(enc.statsBytes) * 8.0 * 0.3
             let avgAge = enc.statsAgeCount > 0 ? enc.statsAgeSumMs / Double(enc.statsAgeCount) : 0
-            LogManager.shared.log(String(format: "Pipeline %@: %.1ffps, %.1fMbps, avg frame age: %.1fms, skipped: %d, target: %.1fMbps, in-flight: %d (max %d), src drops: %d, encoder: %@ (%@)",
-                p.service.name, fps, mbps, avgAge, enc.adaptDrops, Double(enc.currentBitrate) / 1_000_000.0,
+            LogManager.shared.log(String(format: "Pipeline %@: %.1ffps, %.1fMbps, avg frame age: %.1fms, deliver: %.2fms, queue: %.2fms, encode: %.2fms, skipped: %d, target: %.1fMbps, in-flight: %d (max %d), src drops: %d, encoder: %@ (%@)",
+                p.service.name, fps, mbps, avgAge, enc.statsDeliverAvgMs, enc.statsQueueAvgMs, enc.statsEncodeAvgMs,
+                enc.adaptDrops, Double(enc.currentBitrate) / 1_000_000.0,
                 enc.statsFramesInFlight, enc.statsMaxFramesInFlight, enc.statsSourceDrops,
                 enc.activeEncoderID ?? "unknown", enc.usesHardwareEncoder ? "hardware" : "software"))
             enc.statsFrames = 0

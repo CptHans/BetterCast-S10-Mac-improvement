@@ -3,6 +3,7 @@ import ScreenCaptureKit
 import CoreMedia
 import QuartzCore
 import CoreVideo
+import Darwin
 
 class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
@@ -35,6 +36,14 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let screenSampleQueue: DispatchQueue?
     private let audioSampleQueue: DispatchQueue?
 
+    // A/B tuning knobs, read once when the recorder is created so a defaults change
+    // takes effect on the next stream start rather than mid-stream. nil = existing
+    // behaviour (the values computed below).
+    /// `cm.capture.queueDepth`, clamped to SCK's valid 1...8 range.
+    private let knobQueueDepth: Int?
+    /// `cm.capture.minFrameFps`, the capture rate cap for minimumFrameInterval.
+    private let knobMinFrameFps: Int?
+
     /// Called on the main queue when capture stops on its own (not via stopCapture),
     /// typically because the Mac put its displays to sleep. The owner restarts it.
     var onStreamStopped: (() -> Void)?
@@ -54,6 +63,13 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         // order and out of the shared global pool, where competing work delays them.
         self.screenSampleQueue = useDedicatedCaptureQueue ? DispatchQueue(label: "com.bettercast.sender.screen-capture", qos: .userInitiated) : nil
         self.audioSampleQueue = useDedicatedCaptureQueue ? DispatchQueue(label: "com.bettercast.sender.audio-capture", qos: .userInitiated) : nil
+        // 0 (or absent) means "no override". queueDepth must be >= 1, so a positive
+        // value is clamped into SCK's supported 1...8 range.
+        let defaults = UserDefaults.standard
+        let queueDepthKnob = defaults.integer(forKey: "cm.capture.queueDepth")
+        self.knobQueueDepth = queueDepthKnob > 0 ? min(max(queueDepthKnob, 1), 8) : nil
+        let minFpsKnob = defaults.integer(forKey: "cm.capture.minFrameFps")
+        self.knobMinFrameFps = minFpsKnob > 0 ? minFpsKnob : nil
         super.init()
     }
     
@@ -117,14 +133,17 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 config = SCStreamConfiguration()
                 effectiveHDR = false
             }
+            let minFrameFps = knobMinFrameFps ?? Int(captureFPS)
             config.width = width
             config.height = height
-            config.minimumFrameInterval = CMTime(value: 1, timescale: captureFPS)
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, minFrameFps)))
             // Low queue depth = less capture-side buffering = lower input-to-display latency.
             // 4 instead of 3 because the frame pump retains the newest buffer from this pool;
             // SCK still has 3 free buffers in flight, so effective latency is unchanged.
             // The dedicated wired queue can afford an even shallower pool.
-            config.queueDepth = useDedicatedCaptureQueue ? 2 : (captureFPS > 60 ? 8 : 4)
+            config.queueDepth = knobQueueDepth ?? (useDedicatedCaptureQueue ? 2 : (captureFPS > 60 ? 8 : 4))
+            LogManager.shared.log(String(format: "ScreenRecorder: knobs queueDepth=%d minFrameInterval=%.5fs (%dfps)",
+                                         config.queueDepth, CMTimeGetSeconds(config.minimumFrameInterval), minFrameFps))
             config.capturesAudio = captureAudio
             if effectiveHDR {
                 config.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -378,16 +397,56 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     // SCStreamOutput
+    /// Cached once: displayTime attachments are mach absolute ticks.
+    private static let machTimebase: mach_timebase_info_data_t = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        return tb
+    }()
+
+    /// ScreenCaptureKit delivery delay: from the frame's composited displayTime
+    /// attachment to this handler receiving it, in ms. Only complete frames carry a
+    /// usable display time; idle/blank frames are skipped. No allocation per frame.
+    private func deliveryDelayMs(_ sampleBuffer: CMSampleBuffer, receivedTicks: UInt64) -> Double? {
+        guard let status = CMGetAttachment(sampleBuffer, key: SCStreamFrameInfo.status.rawValue as CFString, attachmentModeOut: nil) as? NSNumber,
+              status.intValue == SCFrameStatus.complete.rawValue,
+              let display = CMGetAttachment(sampleBuffer, key: SCStreamFrameInfo.displayTime.rawValue as CFString, attachmentModeOut: nil) else {
+            return nil
+        }
+        let tb = ScreenRecorder.machTimebase
+        let numer = Double(tb.numer)
+        let denom = Double(tb.denom)
+        // Documented as a mach absolute time (CFNumber). Handle a CMTime dictionary
+        // encoding too, without adding per-frame work on the normal path.
+        if let ticksNumber = display as? NSNumber {
+            let displayTicks = ticksNumber.uint64Value
+            guard receivedTicks >= displayTicks else { return nil }
+            return Double(receivedTicks - displayTicks) * numer / denom / 1_000_000.0
+        }
+        if CFGetTypeID(display) == CFDictionaryGetTypeID() {
+            let displayTime = CMTimeMakeFromDictionary(display as! CFDictionary)
+            guard displayTime.isValid, displayTime.timescale != 0 else { return nil }
+            let receivedSeconds = Double(receivedTicks) * numer / denom / 1_000_000_000.0
+            let delayMs = (receivedSeconds - CMTimeGetSeconds(displayTime)) * 1000.0
+            return delayMs >= 0 ? delayMs : nil
+        }
+        return nil
+    }
+
     private var frameCount = 0
     private var audioFrameCount = 0
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         switch type {
         case .screen:
+            let receivedTicks = mach_absolute_time()
             frameCount += 1
             if frameCount % 300 == 0 {
                 LogManager.shared.log("ScreenRecorder: Captured frame \(frameCount)")
             }
-            let accepted = videoEncoder?.encode(sampleBuffer: sampleBuffer) ?? false
+            if let delayMs = deliveryDelayMs(sampleBuffer, receivedTicks: receivedTicks) {
+                videoEncoder?.recordDelivery(ms: delayMs)
+            }
+            let accepted = videoEncoder?.encode(sampleBuffer: sampleBuffer, receivedAt: receivedTicks) ?? false
             let nowReal = CACurrentMediaTime()
             // Copy the frame into our own buffer now, while it's still valid on this thread.
             if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {

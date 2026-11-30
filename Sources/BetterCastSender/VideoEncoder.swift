@@ -3,6 +3,7 @@ import VideoToolbox
 import CoreMedia
 import CoreImage
 import CoreVideo
+import Darwin
 
 /// Which video codec a pipeline encodes with.
 enum StreamCodec: String, CaseIterable, Identifiable {
@@ -53,6 +54,16 @@ class VideoEncoder {
             encodeMaxFramesInFlight = encodeFramesInFlight
             encodeSourceDrops = 0
             encodeMetricsLock.unlock()
+            // The split of the age above rolls over with the same 1 Hz window.
+            latencyLock.lock()
+            deliverSumMs = 0
+            deliverCount = 0
+            queueSumMs = 0
+            queueCount = 0
+            encodeSumMs = 0
+            encodeCount = 0
+            encodeStartTicks.removeAll(keepingCapacity: true)
+            latencyLock.unlock()
         }
     }
     var statsBytes: Int = 0
@@ -61,6 +72,27 @@ class VideoEncoder {
     /// Capture wall-clock per PTS, so age survives frames VideoToolbox never emits.
     private var captureTimesNs: [Int64: UInt64] = [:]
     private let captureTimesLock = NSLock()
+
+    // Split of "avg frame age" into its parts, same 1 Hz window as the age/Mbps
+    // counters and cleared by the same statsFrames hook. One lock, six counters.
+    private let latencyLock = NSLock()
+    private var deliverSumMs: Double = 0
+    private var deliverCount = 0
+    private var queueSumMs: Double = 0
+    private var queueCount = 0
+    private var encodeSumMs: Double = 0
+    private var encodeCount = 0
+    /// PTS -> mach ticks at VTCompressionSessionEncodeFrame submission. The output
+    /// callback matches by PTS; bounded so a frame VideoToolbox never returns cannot
+    /// grow it without limit.
+    private var encodeStartTicks: [Int64: UInt64] = [:]
+
+    /// Cached once: mach absolute ticks -> ms needs the host timebase.
+    private static let machTimebase: mach_timebase_info_data_t = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        return tb
+    }()
 
     // Encode-side diagnostics, merged into the stats above rather than logged on a
     // separate timer. The admission gate needs the in-flight count anyway.
@@ -82,6 +114,34 @@ class VideoEncoder {
     var statsSourceDrops: Int {
         encodeMetricsLock.lock(); defer { encodeMetricsLock.unlock() }
         return encodeSourceDrops
+    }
+
+    /// Per-second averages of the capture->encode split. Read by the stats line;
+    /// cleared by the statsFrames reset hook so they describe the window just printed.
+    /// `deliver`: SCK composited displayTime -> capture handler receipt (complete frames).
+    var statsDeliverAvgMs: Double {
+        latencyLock.lock(); defer { latencyLock.unlock() }
+        return deliverCount > 0 ? deliverSumMs / Double(deliverCount) : 0
+    }
+    /// `queue`: capture handler receipt -> VTCompressionSessionEncodeFrame call.
+    var statsQueueAvgMs: Double {
+        latencyLock.lock(); defer { latencyLock.unlock() }
+        return queueCount > 0 ? queueSumMs / Double(queueCount) : 0
+    }
+    /// `encode`: VTCompressionSessionEncodeFrame call -> output callback (matched by PTS).
+    var statsEncodeAvgMs: Double {
+        latencyLock.lock(); defer { latencyLock.unlock() }
+        return encodeCount > 0 ? encodeSumMs / Double(encodeCount) : 0
+    }
+
+    /// Recorded by ScreenRecorder for each complete frame: ScreenCaptureKit's own
+    /// delivery delay, measured at the capture handler before encoding happens.
+    func recordDelivery(ms: Double) {
+        guard ms.isFinite else { return }
+        latencyLock.lock()
+        deliverSumMs += ms
+        deliverCount += 1
+        latencyLock.unlock()
     }
     /// The encoder VideoToolbox actually selected, for the per-second stats line.
     private(set) var activeEncoderID: String?
@@ -185,7 +245,20 @@ class VideoEncoder {
         self.colorDepth = codec == .h264 ? .eightBit : (hdrEnabled ? .tenBit : colorDepth)
         self.wideColorGamut = wideColorGamut
         self.hdrEnabled = hdrEnabled
-        self.maximumFramesInFlight = maximumFramesInFlight
+        // A/B knob: retune the wired admission-gate depth without a rebuild. It only
+        // applies to a pipeline the caller gated (non-nil init argument); 0/absent
+        // keeps that argument.
+        var effectiveMaximumFramesInFlight = maximumFramesInFlight
+        var maxInFlightOverride = false
+        if maximumFramesInFlight != nil {
+            let knob = UserDefaults.standard.integer(forKey: "cm.encode.maxInFlight")
+            if knob > 0 {
+                effectiveMaximumFramesInFlight = knob
+                maxInFlightOverride = true
+            }
+        }
+        self.maximumFramesInFlight = effectiveMaximumFramesInFlight
+        LogManager.shared.log("VideoEncoder: maxInFlight=\(effectiveMaximumFramesInFlight.map(String.init) ?? "unlimited")\(maxInFlightOverride ? " (cm.encode.maxInFlight override)" : "")")
         self.encoderID = encoderID
 
         var status = VTCompressionSessionCreate(
@@ -344,12 +417,16 @@ class VideoEncoder {
         burstMultiplier = value
     }
 
+    /// - Parameter receivedAt: optional mach absolute ticks from the capture handler's
+    ///   receipt, so the queue (receipt -> EncodeFrame) part of the latency split can
+    ///   be measured. Callers without a receipt pass nil.
     @discardableResult
-    func encode(sampleBuffer: CMSampleBuffer) -> Bool {
+    func encode(sampleBuffer: CMSampleBuffer, receivedAt: UInt64? = nil) -> Bool {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return false }
         return encodeFrame(imageBuffer: imageBuffer,
                            pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
-                           duration: CMSampleBufferGetDuration(sampleBuffer))
+                           duration: CMSampleBufferGetDuration(sampleBuffer),
+                           receivedAt: receivedAt)
     }
 
     /// Encode a raw CVPixelBuffer directly. Used by the CGDisplayStream legacy capture
@@ -429,7 +506,7 @@ class VideoEncoder {
     }
 
     @discardableResult
-    func encodeFrame(imageBuffer rawImageBuffer: CVImageBuffer, pts: CMTime, duration: CMTime) -> Bool {
+    func encodeFrame(imageBuffer rawImageBuffer: CVImageBuffer, pts: CMTime, duration: CMTime, receivedAt: UInt64? = nil) -> Bool {
         guard let session = compressionSession else { return false }
         // Applied here rather than at either call site so the legacy path, the
         // ScreenCaptureKit path and the static-frame pump all get it for free.
@@ -499,6 +576,23 @@ class VideoEncoder {
         captureTimesNs[pts.value] = DispatchTime.now().uptimeNanoseconds
         captureTimesLock.unlock()
 
+        // Queue delay: capture handler receipt -> this submission. Start the encoder
+        // clock for the same PTS here; the output callback matches it by PTS.
+        let encodeTicks = mach_absolute_time()
+        if let receivedAt {
+            let delta = encodeTicks >= receivedAt ? encodeTicks - receivedAt : 0
+            let tb = VideoEncoder.machTimebase
+            let queueMs = Double(delta) * Double(tb.numer) / Double(tb.denom) / 1_000_000.0
+            latencyLock.lock()
+            queueSumMs += queueMs
+            queueCount += 1
+            latencyLock.unlock()
+        }
+        latencyLock.lock()
+        if encodeStartTicks.count > 256 { encodeStartTicks.removeAll(keepingCapacity: true) }
+        encodeStartTicks[pts.value] = encodeTicks
+        latencyLock.unlock()
+
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: imageBuffer,
@@ -511,7 +605,10 @@ class VideoEncoder {
         
         if status != noErr {
              // VideoToolbox will not call back for a frame it refused, so release the
-             // in-flight slot here.
+             // in-flight slot and its encoder-clock entry here.
+             latencyLock.lock()
+             encodeStartTicks.removeValue(forKey: pts.value)
+             latencyLock.unlock()
              recordEncodeCompletion()
              LogManager.shared.log("VideoEncoder: Encode failed \(status)")
         }
@@ -543,6 +640,18 @@ class VideoEncoder {
             statsAgeCount += 1
         }
         captureTimesLock.unlock()
+
+        // Encode part of the split: EncodeFrame submission -> this callback, by PTS.
+        let nowTicks = mach_absolute_time()
+        latencyLock.lock()
+        if let submittedTicks = encodeStartTicks.removeValue(forKey: presentationTimeStamp.value) {
+            let delta = nowTicks >= submittedTicks ? nowTicks - submittedTicks : 0
+            let tb = VideoEncoder.machTimebase
+            let encodeMs = Double(delta) * Double(tb.numer) / Double(tb.denom) / 1_000_000.0
+            encodeSumMs += encodeMs
+            encodeCount += 1
+        }
+        latencyLock.unlock()
         
         // Check if keyframe using Swift casting (Safe)
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
