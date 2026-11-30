@@ -4416,6 +4416,43 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
     }
 
+    /// Whether an `adb devices` line is a device on the USB cable.
+    ///
+    /// Wireless ADB shows up either as `ip:port` or, for Android 11+ wireless debugging
+    /// found over mDNS, as `adb-<serial>-<id>._adb-tls-connect._tcp`. The second form has
+    /// no colon, so the old colon test counted a Wi-Fi tablet as "USB" and streamed to
+    /// it over the radio while the UI said cable.
+    private static func isUSBDeviceLine(_ line: String) -> Bool {
+        line.contains("\tdevice") && !line.contains(":") && !line.hasPrefix("emulator-")
+            && !line.contains("._adb-tls-connect.") && !line.contains("._adb-tls-pairing.")
+    }
+
+    /// The USB device to stream to. With a phone and a tablet both on the cable, `adb
+    /// devices` order is arbitrary, so prefer the one that is running a BetterCast
+    /// receiver right now; fall back to the first.
+    private func preferredUSBSerial(fromDevicesOutput output: String) -> String? {
+        let serials = output.components(separatedBy: "\n")
+            .filter(NetworkClient.isUSBDeviceLine)
+            .compactMap { $0.components(separatedBy: "\t").first }
+        return preferReceiverHost(serials, label: "ADB USB")
+    }
+
+    /// Receiver builds that may be installed, in launch-preference order. The CM build
+    /// is a separate package (`.cm`) so it can sit next to the stock app.
+    static let receiverPackages = ["com.bettercast.receiver.cm", "com.bettercast.receiver",
+                                   "com.bettercast.receiver.optimized"]
+
+    /// Of several candidate devices, the one currently running a receiver, else the first.
+    private func preferReceiverHost(_ serials: [String], label: String) -> String? {
+        guard serials.count > 1 else { return serials.first }
+        let running = serials.first { serial in
+            let r = runAdb(["-s", serial, "shell", "pidof"] + NetworkClient.receiverPackages)
+            return r.success && !r.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if let running { LogManager.shared.log("\(label): \(serials.count) devices; using \(running), which runs the receiver") }
+        return running ?? serials.first
+    }
+
     /// Get the Android device's WiFi IP address via ADB
     /// - Parameter serial: Optional device serial to target (required when multiple devices connected)
     private func getDeviceIP(serial: String? = nil) -> String? {
@@ -4731,12 +4768,12 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             // 1. Check for connected devices (USB and/or WiFi)
             let devices = self.runAdb(["devices"])
             let allLines = devices.output.components(separatedBy: "\n").filter { $0.contains("\tdevice") }
-            let usbLines = allLines.filter { !$0.contains(":") }
-            let wifiLines = allLines.filter { $0.contains(":") }
+            let usbLines = allLines.filter(NetworkClient.isUSBDeviceLine)
+            let wifiLines = allLines.filter { !NetworkClient.isUSBDeviceLine($0) && !$0.hasPrefix("emulator-") }
+            let wifiSerials = wifiLines.compactMap { $0.components(separatedBy: "\t").first }
 
             // If already connected via WiFi ADB, just set up port forwarding directly
-            if let wifiLine = wifiLines.first {
-                let wifiSerial = wifiLine.components(separatedBy: "\t").first ?? ""
+            if let wifiSerial = self.preferReceiverHost(wifiSerials, label: "ADB Wireless") {
                 LogManager.shared.log("ADB Wireless: Already connected via WiFi: \(wifiSerial)")
 
                 // Disconnect existing streaming pipeline
@@ -4780,7 +4817,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 return
             }
 
-            let serial = usbLines[0].components(separatedBy: "\t").first ?? ""
+            let serial = self.preferReceiverHost(usbLines.compactMap { $0.components(separatedBy: "\t").first }, label: "ADB Wireless setup") ?? ""
             DispatchQueue.main.async {
                 self.adbStatus = tr("Found: %@", serial)
                 LogManager.shared.log("ADB Wireless: Found USB device \(serial)")
@@ -4936,16 +4973,12 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             let devices = self.runAdb(["devices"])
-            let hasUSB = devices.output.components(separatedBy: "\n").contains {
-                $0.contains("\tdevice") && !$0.contains(":") && !$0.hasPrefix("emulator-")
-            }
+            let hasUSB = devices.output.components(separatedBy: "\n").contains(where: NetworkClient.isUSBDeviceLine)
             // Ask the phone what it is, so the cable can be matched to the row the user
             // already has rather than appearing as a separate device. Pinned with -s:
             // a bare `adb shell` errors out whenever a wireless ADB device is also
             // attached, which is exactly the case this feature exists to handle.
-            let usbSerial = devices.output.components(separatedBy: "\n")
-                .first { $0.contains("\tdevice") && !$0.contains(":") && !$0.hasPrefix("emulator-") }
-                .flatMap { $0.components(separatedBy: "\t").first }
+            let usbSerial = self.preferredUSBSerial(fromDevicesOutput: devices.output)
             let model: String? = usbSerial.flatMap { serial in
                 let r = self.runAdb(["-s", serial, "shell", "getprop", "ro.product.model"])
                 guard r.success else { return nil }
@@ -4999,17 +5032,26 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // second activity on the first, and the two fought over the listening port.
         // The manifest now pins the app to a single instance, but skipping the launch
         // also avoids yanking the app to the foreground mid-stream.
-        let running = runAdb(prefix + ["shell", "pidof", "com.bettercast.receiver"])
+        // Any receiver build counts: the CM build installs as its own package next to
+        // the stock one, and launching a second receiver while one is listening makes
+        // the two fight over the port.
+        let running = runAdb(prefix + ["shell", "pidof"] + NetworkClient.receiverPackages)
         if running.success, !running.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             LogManager.shared.log("ADB: Receiver app already running on the phone")
             return
         }
 
+        // Launch the first installed build in preference order (CM build first).
+        let installed = Set(runAdb(prefix + ["shell", "pm", "list", "packages", "com.bettercast.receiver"]).output
+            .components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) })
+        let package = NetworkClient.receiverPackages.first { installed.contains("package:\($0)") }
+            ?? "com.bettercast.receiver"
+
         // --activity-single-top reuses the existing task rather than starting
         // another copy on top of it.
         let args = prefix + [
             "shell", "am", "start", "--activity-single-top",
-            "-n", "com.bettercast.receiver/.MainActivity"
+            "-n", "\(package)/com.bettercast.receiver.MainActivity"
         ]
         let result = runAdb(args)
         if result.success {
@@ -5031,14 +5073,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
             // Find USB device serial (filter out wireless connections which contain ":")
             let devices = self.runAdb(["devices"])
-            let usbLines = devices.output.components(separatedBy: "\n").filter {
-                $0.contains("\tdevice") && !$0.contains(":") && !$0.hasPrefix("emulator-")
-            }
             // Detect a connected-but-unauthorized device so we can give a precise hint.
             let unauthorized = devices.output.components(separatedBy: "\n").contains {
                 $0.contains("\tunauthorized") || $0.contains("\tno permissions")
             }
-            let serial = usbLines.first?.components(separatedBy: "\t").first
+            let serial = self.preferredUSBSerial(fromDevicesOutput: devices.output)
 
             guard let serial = serial else {
                 DispatchQueue.main.async {
