@@ -30,6 +30,12 @@ estimated ~30 ms glass to glass.
   Receiver UI window: not redrawing while streaming. Explicit "now" present time: 21.0 vs 22.2 ms (adopted).
   Revised end-to-end estimate ≈ 9 encode + 0.5 USB + 9 decode + 21 display ≈ 40 ms (+ Mac compositor frame).
 
+- **Front-buffered video (default since 2026-12-01):** decoded frame drawn straight into a front-buffer layer
+  (androidx graphics-core GLFrontBufferedRenderer, FrontBufferVideoView.kt). Frame available → drawn ~3.8 ms;
+  visible within the current scanout (~4 ms avg, est.). Display stage est. ~21 → ~8 ms; total est. ~40 → ~27 ms.
+  User: clearly faster, no tearing/flicker. Unbuffered finger input added too. No tunneled playback on this Tab
+  (no decoder/XML declares it, sideband streams unused). Not yet verified end-to-end (slow-mo clock test pending).
+
 ## Latency ideas, measure first
 1. Measure the adb forward tunnel cost (RTT + jitter at 50 Mbps) on the cable. If significant, try USB
    tethering (plain network over USB), then Android Open Accessory (custom raw USB channel) as the lean option.
