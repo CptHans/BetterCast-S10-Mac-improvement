@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
         // an attach intent, use that accessory. With no accessory attached this only
         // registers two receivers and finds nothing.
         AccessoryTunnel.start(this)
+        logFrontBufferSupport()
         AccessoryTunnel.onAccessoryIntent(intent)
 
         // Keep screen on
@@ -229,6 +230,35 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    /**
+     * Latency probe: can this GPU/display give us a front-buffered layer (draw straight
+     * into what is being scanned out, skipping the compositor's ~21 ms queue)? Logged
+     * once at startup under tag BCFrontBuffer; decides whether a front-buffer video
+     * renderer is worth building.
+     */
+    private fun logFrontBufferSupport() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) {
+            android.util.Log.i("BCFrontBuffer", "API < 33: front-buffer usage not available")
+            return
+        }
+        val usage = android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or
+            android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
+            android.hardware.HardwareBuffer.USAGE_COMPOSER_OVERLAY or
+            android.hardware.HardwareBuffer.USAGE_FRONT_BUFFER
+        val sizes = listOf(2960 to 1848, 1848 to 2960, 1920 to 1080)
+        for ((w, h) in sizes) {
+            val ok = android.hardware.HardwareBuffer.isSupported(
+                w, h, android.hardware.HardwareBuffer.RGBA_8888, 1, usage
+            )
+            android.util.Log.i("BCFrontBuffer", "front-buffer RGBA_8888 ${w}x$h supported=$ok")
+        }
+        val noOverlay = android.hardware.HardwareBuffer.isSupported(
+            2960, 1848, android.hardware.HardwareBuffer.RGBA_8888, 1,
+            usage and android.hardware.HardwareBuffer.USAGE_COMPOSER_OVERLAY.inv()
+        )
+        android.util.Log.i("BCFrontBuffer", "front-buffer without overlay flag supported=$noOverlay")
     }
 
     override fun onNewIntent(intent: Intent) {

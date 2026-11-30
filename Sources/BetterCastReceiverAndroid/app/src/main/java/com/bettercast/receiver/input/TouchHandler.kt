@@ -246,6 +246,15 @@ class TouchHandler(
             return true
         }
 
+        // Android batches touch input to the display refresh, so a finger move waited up
+        // to one frame (8 ms at 120 Hz) before we saw it. The pen already opts out; do the
+        // same for fingers for the rest of this gesture.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+        ) {
+            view.requestUnbufferedDispatch(event)
+        }
+
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             fingerDetectorsActive = false
         } else {
