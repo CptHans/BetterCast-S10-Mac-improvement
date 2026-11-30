@@ -27,6 +27,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * bulk endpoints. OPEN/DATA/CLOSE on the USB link map one-to-one onto a socket to the
  * receiver's own port 127.0.0.1:51820, exactly as `adb forward` used to.
  *
+ * v2 handshake (docs/cm/AOA.md): the link is self-synchronising (see
+ * [AccessoryDecoder]); this side sends HELLO as soon as the accessory opens and
+ * again in reply to every PING while idle, because the Mac holds OPEN/DATA until
+ * it has seen a HELLO. A link failure does not wait for a re-attach: while the
+ * CMST/BetterCast accessory is still listed by UsbManager, `openAccessory` is
+ * retried every second.
+ *
  * Everything here is inert while no matching accessory is attached: [start] only
  * registers for attach/detach broadcasts and looks for CMST/BetterCast.
  */
@@ -39,6 +46,9 @@ object AccessoryTunnel {
     private const val SESSION_HOST = "127.0.0.1"
     private const val SESSION_PORT = 51820
     private const val CONNECT_TIMEOUT_MS = 2_000
+
+    /** How often a lost link tries `openAccessory` again while attached. */
+    private const val RETRY_INTERVAL_MS = 1_000L
 
     /** Accessory reads keep whole frames plus the odd partial one. */
     private const val USB_READ_BUFFER = 16_384
@@ -55,6 +65,12 @@ object AccessoryTunnel {
     private var permissionReceiver: BroadcastReceiver? = null
     private var permissionPending = false
     private var pendingAccessory: UsbAccessory? = null
+
+    /** Background `openAccessory` retry after a link failure, if one is running. */
+    private var retryThread: Thread? = null
+
+    /** Bumped whenever a retry must stop; a stale loop sees the mismatch. */
+    private var retryGeneration = 0
 
     // ---- public lifecycle ---------------------------------------------------
 
@@ -104,6 +120,7 @@ object AccessoryTunnel {
             running = false
             permissionPending = false
             pendingAccessory = null
+            stopRetryLocked("stop")
             unregisterReceiversLocked()
             appContext = null
             val current = link
@@ -182,6 +199,7 @@ object AccessoryTunnel {
         }
         if (descriptor == null) {
             Log.w(TAG, "openAccessory returned null")
+            startRetryLocked("openAccessory returned null")
             return
         }
         try {
@@ -192,10 +210,13 @@ object AccessoryTunnel {
             permissionPending = false
             pendingAccessory = null
             Log.i(TAG, "opened accessory $MANUFACTURER/$MODEL ($reason)")
+            // The reader thread announces the link with a HELLO before it reads,
+            // so opening never blocks the caller (often the main thread).
             opened.start()
         } catch (e: Exception) {
             Log.w(TAG, "could not open accessory streams", e)
             runCatching { descriptor.close() }
+            startRetryLocked("could not open accessory streams")
         }
     }
 
@@ -208,29 +229,108 @@ object AccessoryTunnel {
 
     /** Called by a [Link] when its reader or writer can no longer use the accessory. */
     private fun linkFailed(failed: Link, reason: String) {
-        val old = synchronized(lock) {
+        val shouldRetry = synchronized(lock) {
             if (link !== failed) return
             link = null
             permissionPending = false
             pendingAccessory = null
-            Log.i(TAG, "link lost ($reason) — waiting for the next attach")
-            failed
+            if (!running) {
+                Log.i(TAG, "link lost ($reason) — stopped")
+                false
+            } else {
+                Log.i(TAG, "link lost ($reason)")
+                true
+            }
         }
-        old.shutdown()
+        failed.shutdown()
+        // The accessory usually stays attached when a bulk transfer fails (the
+        // Tab opened it mid-stream on the first hardware run, for example), so
+        // keep trying instead of waiting for an attach that never comes.
+        if (shouldRetry) synchronized(lock) { startRetryLocked(reason) }
     }
 
     private fun onAccessoryDetached(detached: UsbAccessory?) {
         val old = synchronized(lock) {
             if (!running) return
-            val current = link ?: return
-            if (detached != null && !sameAccessory(current.accessory, detached)) return
+            if (detached != null && !matches(detached)) return
+            val current = link
+            if (current != null && detached != null && !sameAccessory(current.accessory, detached)) return
+            stopRetryLocked("detached")
             link = null
             permissionPending = false
             pendingAccessory = null
             Log.i(TAG, "accessory detached")
             current
         }
-        old.shutdown()
+        old?.shutdown()
+    }
+
+    // ---- link recovery ------------------------------------------------------
+
+    /**
+     * Retries `openAccessory` every [RETRY_INTERVAL_MS] for as long as
+     * UsbManager still lists the CMST/BetterCast accessory. Must be called with
+     * [lock] held.
+     */
+    private fun startRetryLocked(reason: String) {
+        if (!running) return
+        val ctx = appContext ?: return
+        if (link != null) return
+        if (retryThread?.isAlive == true) return
+        if (findAccessory(ctx) == null) {
+            Log.i(TAG, "accessory no longer listed — not retrying ($reason)")
+            return
+        }
+
+        val generation = ++retryGeneration
+        Log.i(TAG, "retrying openAccessory every $RETRY_INTERVAL_MS ms ($reason)")
+        val thread = Thread(loop@{
+            try {
+                while (true) {
+                    Thread.sleep(RETRY_INTERVAL_MS)
+                    val opened = synchronized(lock) {
+                        if (!running || generation != retryGeneration) return@loop
+                        val context = appContext ?: return@loop
+                        val manager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+                            ?: return@loop
+                        val accessory = manager.accessoryList?.firstOrNull { matches(it) }
+                        if (accessory == null) {
+                            Log.i(TAG, "accessory no longer listed — stopped retrying")
+                            return@loop
+                        }
+                        if (!manager.hasPermission(accessory)) {
+                            Log.i(TAG, "permission lost — requesting it again")
+                            requestPermissionLocked(context, manager, accessory)
+                            return@loop
+                        }
+                        openLocked(manager, accessory, "retry")
+                        link
+                    }
+                    if (opened != null) {
+                        Log.i(TAG, "recovered accessory $MANUFACTURER/$MODEL")
+                        return@loop
+                    }
+                }
+            } catch (e: InterruptedException) {
+                // stop() or a detach cancelled the retry.
+            } finally {
+                synchronized(lock) {
+                    if (retryThread === Thread.currentThread()) retryThread = null
+                }
+            }
+        }, "aoa-usb-retry")
+        thread.isDaemon = true
+        retryThread = thread
+        thread.start()
+    }
+
+    /** Cancels a pending link retry. Must be called with [lock] held. */
+    private fun stopRetryLocked(reason: String) {
+        retryGeneration++
+        val thread = retryThread ?: return
+        retryThread = null
+        thread.interrupt()
+        Log.i(TAG, "stopped accessory retry ($reason)")
     }
 
     private fun onPermissionResult(granted: Boolean, accessory: UsbAccessory?) {
@@ -375,9 +475,12 @@ object AccessoryTunnel {
                 Log.w(TAG, "could not raise reader thread priority", e)
             }
             val decoder = AccessoryDecoder()
+            decoder.onResync = { skipped -> Log.i(TAG, "resynced after $skipped bytes") }
             val buffer = ByteArray(USB_READ_BUFFER)
             var reason = "accessory read ended"
             try {
+                // v2 handshake: the Mac holds OPEN/DATA until it sees a HELLO.
+                writeAccessory(AccessoryFraming.encode(AccessoryFraming.TYPE_HELLO))
                 while (!closed) {
                     val count = inputStream.read(buffer)
                     if (count < 0) {
@@ -411,9 +514,18 @@ object AccessoryTunnel {
                     Log.i(TAG, "CLOSE from Mac")
                     closeSession()
                 }
-                AccessoryFraming.TYPE_PING ->
-                    writeAccessory(AccessoryFraming.encode(AccessoryFraming.TYPE_PONG, message.payload))
+                AccessoryFraming.TYPE_PING -> {
+                    writeAccessory(
+                        AccessoryFraming.encode(AccessoryFraming.TYPE_PONG, message.payload)
+                    )
+                    if (!hasSession()) {
+                        // Re-announce while idle: the Mac only sends OPEN once it
+                        // knows this end is listening for a fresh session.
+                        writeAccessory(AccessoryFraming.encode(AccessoryFraming.TYPE_HELLO))
+                    }
+                }
                 AccessoryFraming.TYPE_PONG -> Unit // RTT probe reply; nothing to do
+                AccessoryFraming.TYPE_HELLO -> Unit // Tab -> Mac only; nothing to do
                 else -> Log.w(
                     TAG,
                     "ignoring unknown frame type 0x%02x (%d bytes)".format(
@@ -526,6 +638,9 @@ object AccessoryTunnel {
         }
 
         // ---- session bookkeeping ---------------------------------------
+
+        private fun hasSession(): Boolean =
+            synchronized(sessionLock) { session != null }
 
         private fun isCurrentSession(socket: Socket): Boolean =
             synchronized(sessionLock) { session === socket }
