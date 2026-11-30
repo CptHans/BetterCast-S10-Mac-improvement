@@ -3954,6 +3954,16 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
     
     func connect(to service: DiscoveredService) {
+        // CM: the cable folds into the device's own (Wi-Fi) row, so a click there used to
+        // dial Wi-Fi even with the cable plugged in. Prefer the wired path for that device.
+        // `defaults write com.bettercast.sender cm.preferUSB -bool false` restores upstream.
+        if service.name != NetworkClient.adbUSBName, adbUSBModel != nil,
+           matchesAttachedAndroid(service.name),
+           UserDefaults.standard.object(forKey: "cm.preferUSB") as? Bool ?? true {
+            LogManager.shared.log("Sender: \(service.name) is on the cable — connecting via Android (USB)")
+            connectADBUSB()
+            return
+        }
         // Check if already connected or currently connecting to this service
         if connectedServices.contains(where: { $0.name == service.name }) {
             LogManager.shared.log("Sender: Already connected to \(service.name)")
@@ -5565,11 +5575,13 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
     func disconnectService(_ service: DiscoveredService) {
         if let entry = pipelines.first(where: { $0.value.service.name == service.name }) {
+            LogManager.shared.log("Sender: disconnect requested by the user (\(service.name))")
             removeConnection(entry.key)
         }
     }
 
     func disconnectConnection(_ connectionId: UUID) {
+        LogManager.shared.log("Sender: disconnect requested by the user (\(pipelines[connectionId]?.service.name ?? "?"))")
         removeConnection(connectionId)
     }
 

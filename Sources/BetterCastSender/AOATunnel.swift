@@ -501,6 +501,11 @@ final class AOATunnel {
         guard isCurrent(generation) else { return false }
 
         startInboundPump()
+        // A Tab that still holds a session from a previous Mac run never sends HELLO
+        // (HELLO means "no session"), so the Mac buffered until its 4 MB limit and dropped
+        // the client. CLOSE ends any such stale session; the PING then draws a HELLO.
+        sendFrame(.close)
+        sendPing()
         startPingTimer()
 
         lock.lock()
