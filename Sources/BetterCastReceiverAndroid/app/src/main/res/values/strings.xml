@@ -153,4 +153,6 @@
     <string name="display_mode_lowest_latency_desc">Frames go straight to the screen. Fastest; fast motion can tear slightly.</string>
     <string name="display_mode_smooth">Smooth</string>
     <string name="display_mode_smooth_desc">No tearing, about 13 ms more delay.</string>
+    <string name="menu_display_smooth">Display: switch to Smooth (no tearing)</string>
+    <string name="menu_display_lowest_latency">Display: switch to Lowest latency</string>
 </resources>

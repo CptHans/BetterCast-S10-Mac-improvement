@@ -473,6 +473,7 @@ private fun ConnectedView(
     // The factory runs once, so keep a handle to push later setting changes into it.
     val touchHandlerRef = remember { mutableStateOf<TouchHandler?>(null) }
     val renderMode by viewModel.settings.videoRenderMode.collectAsState()
+    val frontBufferAvailable = remember { frontBufferSupported() }
     // Hands the decoder from the outgoing video view to the incoming one when the display
     // mode changes mid-stream, without ever pointing it at null (which stops the codec).
     val videoSwap = remember { VideoViewSwap(viewModel.videoDecoder::setSurface) }
@@ -723,6 +724,25 @@ private fun ConnectedView(
                         },
                         onClick = { viewModel.settings.setCursorMode(!cursorMode); menuOpen = false }
                     )
+                    // Live switch without leaving the stream (the Settings tab would tear the
+                    // stream view down). Only offered where front-buffer layers exist.
+                    if (frontBufferAvailable) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(stringResource(
+                                    if (renderMode == VideoRenderMode.LOWEST_LATENCY) R.string.menu_display_smooth
+                                    else R.string.menu_display_lowest_latency
+                                ))
+                            },
+                            onClick = {
+                                viewModel.settings.setVideoRenderMode(
+                                    if (renderMode == VideoRenderMode.LOWEST_LATENCY) VideoRenderMode.SMOOTH
+                                    else VideoRenderMode.LOWEST_LATENCY
+                                )
+                                menuOpen = false
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = {
                             Text(stringResource(
