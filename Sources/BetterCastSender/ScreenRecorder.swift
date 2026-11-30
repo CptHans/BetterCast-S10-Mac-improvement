@@ -406,13 +406,18 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// ScreenCaptureKit delivery delay: from the frame's composited displayTime
     /// attachment to this handler receiving it, in ms. Only complete frames carry a
-    /// usable display time; idle/blank frames are skipped. No allocation per frame.
+    /// usable display time; idle/blank frames are skipped.
     private func deliveryDelayMs(_ sampleBuffer: CMSampleBuffer, receivedTicks: UInt64) -> Double? {
-        guard let status = CMGetAttachment(sampleBuffer, key: SCStreamFrameInfo.status.rawValue as CFString, attachmentModeOut: nil) as? NSNumber,
-              status.intValue == SCFrameStatus.complete.rawValue,
-              let display = CMGetAttachment(sampleBuffer, key: SCStreamFrameInfo.displayTime.rawValue as CFString, attachmentModeOut: nil) else {
+        // ScreenCaptureKit puts its frame info in the per-sample attachments array, not in
+        // the buffer-level attachments CMGetAttachment reads (that always returned nil).
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let info = attachments.first,
+              let statusRaw = info[.status] as? Int,
+              statusRaw == SCFrameStatus.complete.rawValue,
+              let displayAny = info[.displayTime] else {
             return nil
         }
+        let display = displayAny as CFTypeRef
         let tb = ScreenRecorder.machTimebase
         let numer = Double(tb.numer)
         let denom = Double(tb.denom)

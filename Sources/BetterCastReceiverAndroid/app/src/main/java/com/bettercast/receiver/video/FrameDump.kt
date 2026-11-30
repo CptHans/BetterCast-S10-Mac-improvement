@@ -30,7 +30,7 @@ object FrameDump {
     private const val MAX_FRAMES = 1500
     private const val MAX_BYTES = 64L * 1024 * 1024
     private const val PROBE_INTERVAL_MS = 2_000L
-    private const val IDLE_FINISH_MS = 1_500L
+    private const val IDLE_FINISH_MS = 15_000L // pauses in a desktop stream are normal; only a long silence ends the capture
 
     /**
      * Where [ENABLE_FILE] and [DUMP_FILE] live — normally the app's `filesDir`.
