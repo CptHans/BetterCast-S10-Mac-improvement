@@ -65,6 +65,9 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     private val _deviceIp = MutableStateFlow<String?>(null)
     val deviceIp: StateFlow<String?> = _deviceIp.asStateFlow()
 
+    private val _streamFps = MutableStateFlow(120)
+    val streamFps: StateFlow<Int> = _streamFps.asStateFlow()
+
     /** Credentials of the local-only hotspot, non-null only while it is running. */
     private val _hotspot = MutableStateFlow<HotspotManager.Credentials?>(null)
     val hotspot: StateFlow<HotspotManager.Credentials?> = _hotspot.asStateFlow()
@@ -109,6 +112,8 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
 
     val tcpServer = TcpClient()
     val videoDecoder = VideoDecoder()
+    val hdrActive: StateFlow<Boolean>
+        get() = videoDecoder.hdrActive
     private val audioPlayer = AudioPlayer()
     private val serviceAdvertiser = ServiceAdvertiser(application)
     private val serviceDiscovery = ServiceDiscovery(application)
@@ -121,6 +126,14 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
 
     private var wasConnected = false
     private var reconnectWatchdog: Job? = null
+
+    /**
+     * Guards the pair of streamFps and videoDecoder.setExpectedFps. The FPS packet
+     * arrives on the IO thread while disconnects reset it from the main thread; without
+     * one lock the two can interleave and leave the flow and the decoder on different
+     * rates.
+     */
+    private val streamFpsLock = Any()
 
     init {
         // Observe TCP connection state changes
@@ -152,6 +165,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                             }
                             _connectedSenderName.value = null
                             videoDecoder.stop()
+                            resetStreamFps()
                         }
                     }
                     ConnectionState.ERROR -> {
@@ -161,6 +175,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                     }
                     ConnectionState.IDLE -> {
                         wasConnected = false
+                        resetStreamFps()
                         _state.value = ReceiverState.WAITING
                         _statusMessage.value = str(R.string.status_starting)
                     }
@@ -176,6 +191,12 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         // Wire TCP frame data to video decoder
         tcpServer.onFrameReceived = { data ->
             videoDecoder.onFrameData(data)
+        }
+
+        // The Mac announces the pipeline's frame rate on the video stream; match the
+        // panel and decoder to it.
+        tcpServer.onStreamFpsReceived = { fps ->
+            applyStreamFps(fps)
         }
 
         // Wire TCP audio data to the audio player (starts lazily on first real packet).
@@ -237,6 +258,8 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 videoDecoder.requestKeyframeIfNeeded()
             }
             udp.onSenderConnected = {
+                // UDP transports never carry the FPS packet, so keep the default.
+                resetStreamFps()
                 viewModelScope.launch {
                     _state.value = ReceiverState.CONNECTED
                     _statusMessage.value = str(R.string.status_connected_udp)
@@ -274,6 +297,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         udpClient?.stop()
         videoDecoder.stop()
         audioPlayer.stop()
+        resetStreamFps()
         _connectedSenderName.value = null
         _state.value = ReceiverState.WAITING
         _statusMessage.value = str(R.string.status_waiting_connect)
@@ -289,6 +313,8 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 videoDecoder.requestKeyframeIfNeeded()
             }
             udp.onSenderConnected = {
+                // UDP transports never carry the FPS packet, so keep the default.
+                resetStreamFps()
                 viewModelScope.launch {
                     _state.value = ReceiverState.CONNECTED
                     _statusMessage.value = str(R.string.status_connected_udp)
@@ -297,6 +323,26 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
             }
             udp.start()
             udpClient = udp
+        }
+    }
+
+    private fun applyStreamFps(fps: Int) {
+        synchronized(streamFpsLock) {
+            if (fps !in setOf(30, 60, 120)) {
+                Log.w(TAG, "Ignoring unsupported negotiated stream FPS: ${fps}Hz")
+                return
+            }
+            if (_streamFps.value == fps) return
+            _streamFps.value = fps
+            videoDecoder.setExpectedFps(fps)
+            Log.i(TAG, "Negotiated stream FPS: ${fps}Hz")
+        }
+    }
+
+    private fun resetStreamFps() {
+        synchronized(streamFpsLock) {
+            if (_streamFps.value != 120) _streamFps.value = 120
+            videoDecoder.setExpectedFps(120)
         }
     }
 
@@ -425,6 +471,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         udpClient = null
         videoDecoder.stop()
         audioPlayer.stop()
+        resetStreamFps()
         _state.value = ReceiverState.WAITING
         _statusMessage.value = str(R.string.status_stopped)
     }

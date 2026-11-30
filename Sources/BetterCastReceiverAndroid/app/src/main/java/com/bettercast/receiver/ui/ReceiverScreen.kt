@@ -42,6 +42,7 @@ import android.graphics.Rect
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.onGloballyPositioned
 import android.os.Build
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
@@ -63,6 +64,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +96,7 @@ import com.bettercast.receiver.ui.theme.BCType
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 
 @Composable
 fun ReceiverScreen(
@@ -134,6 +137,7 @@ fun ReceiverScreen(
     }
     val statusMessage by viewModel.statusMessage.collectAsState()
     val deviceIp by viewModel.deviceIp.collectAsState()
+    val streamFps by viewModel.streamFps.collectAsState()
 
     Box(
         modifier = Modifier
@@ -161,6 +165,7 @@ fun ReceiverScreen(
                 ConnectedView(
                     viewModel = viewModel,
                     statusMessage = statusMessage,
+                    streamFps = streamFps,
                     navVisible = navVisible,
                     onToggleNav = onToggleNav,
                     onShowSetup = onShowSetup
@@ -446,6 +451,7 @@ private fun ReconnectingView(statusMessage: String, onBack: () -> Unit) {
 private fun ConnectedView(
     viewModel: ReceiverViewModel,
     statusMessage: String,
+    streamFps: Int,
     navVisible: Boolean,
     onToggleNav: () -> Unit,
     onShowSetup: () -> Unit
@@ -460,6 +466,8 @@ private fun ConnectedView(
     var showStatus by remember { mutableStateOf(true) }
     // Bumped by the three-finger reveal, which re-runs the auto-hide timer.
     var revealTick by remember { mutableStateOf(0) }
+    // The surface callback factory runs once; this keeps it reading the current stream FPS.
+    val latestStreamFps = rememberUpdatedState(streamFps)
 
     val videoSize by viewModel.videoDecoder.videoSize.collectAsState()
     val inPip by viewModel.inPictureInPicture.collectAsState()
@@ -504,6 +512,9 @@ private fun ConnectedView(
         AndroidView(
             factory = { context ->
                 SurfaceView(context).apply {
+                    // Tracks the FPS last pushed to the surface, so update() only
+                    // re-applies when the negotiated rate actually changes.
+                    tag = streamFps
                     // Touches map to the surface, and the surface is now exactly the
                     // video rect, so the normalised coordinates are correct in both
                     // fit and fill without any extra letterbox arithmetic.
@@ -520,10 +531,12 @@ private fun ConnectedView(
 
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
+                            configureRefreshRate(this@apply, latestStreamFps.value)
                             viewModel.videoDecoder.setSurface(holder.surface)
                         }
 
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            configureRefreshRate(this@apply, latestStreamFps.value)
                             touchHandler.updateVideoRect(0f, 0f, width.toFloat(), height.toFloat())
                         }
 
@@ -533,7 +546,13 @@ private fun ConnectedView(
                     })
                 }
             },
-            update = { touchHandlerRef.value?.cursorMode = cursorMode },
+            update = { view ->
+                touchHandlerRef.value?.cursorMode = cursorMode
+                if (view.tag != streamFps) {
+                    view.tag = streamFps
+                    configureRefreshRate(view, streamFps)
+                }
+            },
             modifier = videoModifier
                 // Where the video actually sits on screen. PiP animates the window out of
                 // this rect, and it moves with the aspect mode, so report every layout.
@@ -662,6 +681,52 @@ private fun ConnectedView(
                 }
             }
         }
+    }
+}
+
+/**
+ * Hand the surface a frame-rate hint matching the stream.
+ *
+ * The window mode (MainActivity.selectDisplayMode) sets the panel's refresh rate, but a
+ * 120Hz panel can still choose to present at 60 or 90. Surface.setFrameRate tells the
+ * compositor what the producer actually emits, so it can latch onto the matching mode.
+ * Only rates at the panel's native resolution are considered, capped at 120Hz; if none
+ * match, fall back to every supported mode.
+ */
+private fun configureRefreshRate(surfaceView: SurfaceView, streamFps: Int) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    val display = surfaceView.display ?: return
+    val surface = surfaceView.holder.surface
+    if (!surface.isValid) return
+    val modes = display.supportedModes
+    val current = display.mode
+    val nativeRates = modes
+        .filter {
+            it.physicalWidth == current.physicalWidth &&
+                it.physicalHeight == current.physicalHeight &&
+                it.refreshRate <= 120.0f + 0.01f
+        }
+        .map { it.refreshRate }
+    val candidateRates = nativeRates.ifEmpty {
+        modes.map { it.refreshRate }.filter { it <= 120.0f + 0.01f }
+    }
+    val refreshRate = candidateRates.minByOrNull { abs(it - streamFps.toFloat()) } ?: return
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.setFrameRate(
+                refreshRate,
+                android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                android.view.Surface.CHANGE_FRAME_RATE_ALWAYS
+            )
+        } else {
+            surface.setFrameRate(
+                refreshRate,
+                android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+            )
+        }
+        Log.i("ReceiverScreen", "Requested Surface frame rate ${refreshRate}Hz for stream ${streamFps}Hz")
+    } catch (e: RuntimeException) {
+        Log.w("ReceiverScreen", "Surface frame-rate request unavailable", e)
     }
 }
 
