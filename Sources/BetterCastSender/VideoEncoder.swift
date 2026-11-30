@@ -2,6 +2,7 @@ import Foundation
 import VideoToolbox
 import CoreMedia
 import CoreImage
+import CoreVideo
 
 /// Which video codec a pipeline encodes with.
 enum StreamCodec: String, CaseIterable, Identifiable {
@@ -21,6 +22,11 @@ class VideoEncoder {
     private var compressionSession: VTCompressionSession?
     private var frameCount = 0
     private let bitrate: Int
+    private let colorDepth: ColorDepth
+    private let wideColorGamut: Bool
+    private let hdrEnabled: Bool
+    private let maximumFramesInFlight: Int?
+    private let encoderID: String?
     private let rateLimitWindow: Double
     private(set) var currentBitrate: Int
     // Adaptive bitrate state lives on the encoder (a class) — NOT in the pipelines
@@ -37,13 +43,49 @@ class VideoEncoder {
     /// budget while spending none of it, and the Android was crushed against the rest.
     var smoothedBps: Double = 0
 
-    var statsFrames: Int = 0
+    var statsFrames: Int = 0 {
+        didSet {
+            // The 1 Hz pipeline stats pass zeroes statsFrames after printing the window.
+            // Roll the encoder diagnostics over at that same point instead of running a
+            // second stats clock: they then describe exactly the second being reported.
+            guard statsFrames == 0, oldValue > 0 else { return }
+            encodeMetricsLock.lock()
+            encodeMaxFramesInFlight = encodeFramesInFlight
+            encodeSourceDrops = 0
+            encodeMetricsLock.unlock()
+        }
+    }
     var statsBytes: Int = 0
     var statsAgeSumMs: Double = 0
     var statsAgeCount: Int = 0
     /// Capture wall-clock per PTS, so age survives frames VideoToolbox never emits.
     private var captureTimesNs: [Int64: UInt64] = [:]
     private let captureTimesLock = NSLock()
+
+    // Encode-side diagnostics, merged into the stats above rather than logged on a
+    // separate timer. The admission gate needs the in-flight count anyway.
+    private let encodeMetricsLock = NSLock()
+    private var encodeFramesInFlight = 0
+    private var encodeMaxFramesInFlight = 0
+    private var encodeSourceDrops = 0
+    /// Frames submitted to VideoToolbox but not yet returned, read by the stats pass.
+    var statsFramesInFlight: Int {
+        encodeMetricsLock.lock(); defer { encodeMetricsLock.unlock() }
+        return encodeFramesInFlight
+    }
+    /// Peak frames in flight during the current stats window.
+    var statsMaxFramesInFlight: Int {
+        encodeMetricsLock.lock(); defer { encodeMetricsLock.unlock() }
+        return encodeMaxFramesInFlight
+    }
+    /// Source frames rejected by the pre-encode admission gate this window.
+    var statsSourceDrops: Int {
+        encodeMetricsLock.lock(); defer { encodeMetricsLock.unlock() }
+        return encodeSourceDrops
+    }
+    /// The encoder VideoToolbox actually selected, for the per-second stats line.
+    private(set) var activeEncoderID: String?
+    private(set) var usesHardwareEncoder = false
 
     // Sends currently in flight on this pipeline's connection. Written from the encoder
     // callback thread (send start) and the network queue (send completion), hence the
@@ -131,7 +173,7 @@ class VideoEncoder {
     // every parameter-set read used the HEVC API. Those return nothing for an H.264
     // description, so no VPS/SPS/PPS was ever cached or bundled and the receiver sat on a
     // black screen with no way to configure its decoder.
-    init(connectionId: UUID, width: Int, height: Int, bitrate: Int = 20_000_000, expectedFPS: Int = 120, keyframeIntervalSeconds: Double = 10.0, rateLimitWindow: Double = 1.0, codec: StreamCodec = .h264) {
+    init(connectionId: UUID, width: Int, height: Int, bitrate: Int = 20_000_000, expectedFPS: Int = 120, keyframeIntervalSeconds: Double = 10.0, rateLimitWindow: Double = 1.0, codec: StreamCodec = .h264, colorDepth: ColorDepth = .eightBit, wideColorGamut: Bool = false, hdrEnabled: Bool = false, maximumFramesInFlight: Int? = nil, encoderID: String? = nil) {
         self.codec = codec
         self.connectionId = connectionId
         self.bitrate = bitrate
@@ -139,13 +181,23 @@ class VideoEncoder {
         self.rateLimitWindow = rateLimitWindow
         self.expectedFPS = expectedFPS
         self.keyframeThrottleInterval = max(0.3, keyframeIntervalSeconds / 3.0) // Allow forced keyframes at 1/3 the interval
-        
-        let status = VTCompressionSessionCreate(
+        // HDR implies Main10; H.264 has no 10-bit profile in our pipeline, so it is always 8-bit.
+        self.colorDepth = codec == .h264 ? .eightBit : (hdrEnabled ? .tenBit : colorDepth)
+        self.wideColorGamut = wideColorGamut
+        self.hdrEnabled = hdrEnabled
+        self.maximumFramesInFlight = maximumFramesInFlight
+        self.encoderID = encoderID
+
+        var status = VTCompressionSessionCreate(
             allocator: nil,
             width: Int32(width),
             height: Int32(height),
             codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-            encoderSpecification: nil,
+            encoderSpecification: {
+                var specification: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: kCFBooleanTrue as Any]
+                if let encoderID { specification[kVTVideoEncoderSpecification_EncoderID as String] = encoderID }
+                return specification as CFDictionary
+            }(),
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: { (outputCallbackRefCon, _, status, flags, sampleBuffer) in
@@ -156,20 +208,46 @@ class VideoEncoder {
             refcon: Unmanaged.passUnretained(self).toOpaque(),
             compressionSessionOut: &compressionSession
         )
-        
+
+        // A specific encoder (the wired AVE path) is a preference, not a requirement:
+        // older Intel Macs and some universal builds do not expose the public AVE HEVC
+        // session. Retry once with VideoToolbox's normal selection rather than leaving a
+        // pipeline without video.
+        if status != noErr, let encoderID {
+            LogManager.shared.log("VideoEncoder: Requested encoder \(encoderID) unavailable (\(status)); falling back to VideoToolbox's default")
+            compressionSession = nil
+            status = VTCompressionSessionCreate(
+                allocator: nil, width: Int32(width), height: Int32(height),
+                codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+                outputCallback: { refCon, _, status, flags, sampleBuffer in
+                    guard let refCon else { return }
+                    Unmanaged<VideoEncoder>.fromOpaque(refCon).takeUnretainedValue().compressionCallback(status: status, flags: flags, sampleBuffer: sampleBuffer)
+                }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &compressionSession)
+        }
+
         if status != noErr {
             LogManager.shared.log("VideoEncoder: Failed to create session \(status)")
             return
         }
-        
+
         guard let session = compressionSession else { return }
-        
+
         // Configuration for Low-Latency Real-Time Encoding
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
-                             value: codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel
+                             value: codec == .hevc ? (self.colorDepth == .tenBit ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                                                                                  : kVTProfileLevel_HEVC_Main_AutoLevel)
                                                    : kVTProfileLevel_H264_High_AutoLevel)
-        
+        if codec == .hevc && self.colorDepth == .tenBit {
+            // Optional and not implemented by every encoder (notably AVE); the Main10
+            // profile above remains the authoritative depth selection.
+            let bitDepthStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_OutputBitDepth, value: self.colorDepth.rawValue as CFNumber)
+            if bitDepthStatus != noErr {
+                LogManager.shared.log("VideoEncoder: Optional OutputBitDepth unavailable (\(bitDepthStatus)); retaining HEVC profile depth selection")
+            }
+        }
+
         let bitrateCF = bitrate as CFNumber
         // DataRateLimits uses BYTES per period. Shorter windows = tighter per-frame control.
         // P2P uses 0.1s (prevents AWDL buffer bloat), infrastructure uses 1.0s (more flexible).
@@ -200,9 +278,36 @@ class VideoEncoder {
         // With no frame reordering this is safe and shaves a frame of latency off interactive
         // use (e.g. typing on an extended display mirrored to the receiver).
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
+        if encoderID != nil {
+            // Wired 120 Hz: prefer keeping up with the frame rate over spending bits on
+            // quality the cable does not need. Only for the explicitly-requested encoder.
+            let speedStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+            LogManager.shared.log("VideoEncoder: USB encoding-speed preference \(speedStatus == noErr ? "accepted" : "rejected (\(speedStatus))")")
+        }
+
+        // Colour signalling follows the capture format: VideoToolbox's default is BT.709
+        // SDR, so only the wide/HDR modes need explicit properties.
+        if hdrEnabled {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_2020)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_2020)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_HDRMetadataInsertionMode, value: kVTHDRMetadataInsertionMode_Auto)
+        } else if wideColorGamut {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_2020)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_2020)
+        }
 
         VTCompressionSessionPrepareToEncodeFrames(session)
-        LogManager.shared.log("VideoEncoder: Initialized (\(codec == .hevc ? "H.265" : "H.264"), \(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s)")
+
+        // Record what VideoToolbox actually selected; the per-second stats line reports it.
+        var actualEncoder: CFTypeRef?
+        _ = withUnsafeMutablePointer(to: &actualEncoder) { VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_EncoderID, allocator: nil, valueOut: UnsafeMutableRawPointer($0)) }
+        var hardware: CFTypeRef?
+        _ = withUnsafeMutablePointer(to: &hardware) { VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, allocator: nil, valueOut: UnsafeMutableRawPointer($0)) }
+        self.activeEncoderID = (actualEncoder as? String) ?? encoderID
+        self.usesHardwareEncoder = (hardware as? NSNumber)?.boolValue ?? false
+        LogManager.shared.log("VideoEncoder: Initialized (\(codec == .hevc ? (self.colorDepth == .tenBit ? "HEVC Main10" : "HEVC Main") : "H.264"), \(bitrate/1_000_000)Mbps, KF every \(keyframeIntervalSeconds)s, mode: \(hdrEnabled ? "HDR BT.2020 PQ" : (wideColorGamut ? "Wide BT.2020 SDR" : "BT.709/default")), encoder: \(self.activeEncoderID ?? "unknown"), hardware: \(self.usesHardwareEncoder))")
     }
     
     /// Request the next encodable frame be an IDR keyframe.
@@ -239,17 +344,19 @@ class VideoEncoder {
         burstMultiplier = value
     }
 
-    func encode(sampleBuffer: CMSampleBuffer) {
-        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        encodeFrame(imageBuffer: imageBuffer,
-                    pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
-                    duration: CMSampleBufferGetDuration(sampleBuffer))
+    @discardableResult
+    func encode(sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return false }
+        return encodeFrame(imageBuffer: imageBuffer,
+                           pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                           duration: CMSampleBufferGetDuration(sampleBuffer))
     }
 
     /// Encode a raw CVPixelBuffer directly. Used by the CGDisplayStream legacy capture
     /// path, which produces pixel buffers instead of CMSampleBuffers.
-    func encodePixelBuffer(_ pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime = .invalid) {
-        encodeFrame(imageBuffer: pixelBuffer, pts: pts, duration: duration)
+    @discardableResult
+    func encodePixelBuffer(_ pixelBuffer: CVPixelBuffer, pts: CMTime, duration: CMTime = .invalid) -> Bool {
+        return encodeFrame(imageBuffer: pixelBuffer, pts: pts, duration: duration)
     }
 
     /// Re-encode a held frame with a fresh host-clock timestamp. Used by the static-content
@@ -265,14 +372,15 @@ class VideoEncoder {
     private var lastEncodedPTSSeconds: Double = 0
     private let ptsLock = NSLock()
 
-    func encodeRepeatFrame(pixelBuffer: CVPixelBuffer) {
+    @discardableResult
+    func encodeRepeatFrame(pixelBuffer: CVPixelBuffer) -> Bool {
         let interval = 1.0 / Double(max(expectedFPS, 1))
         ptsLock.lock()
         let ptsSeconds = lastEncodedPTSSeconds + interval
         ptsLock.unlock()
-        encodeFrame(imageBuffer: pixelBuffer,
-                    pts: CMTime(seconds: ptsSeconds, preferredTimescale: 1_000_000_000),
-                    duration: .invalid)
+        return encodeFrame(imageBuffer: pixelBuffer,
+                           pts: CMTime(seconds: ptsSeconds, preferredTimescale: 1_000_000_000),
+                           duration: .invalid)
     }
 
     /// Per-receiver dimming, 1.0 = untouched.
@@ -320,11 +428,15 @@ class VideoEncoder {
         return dest
     }
 
-    func encodeFrame(imageBuffer rawImageBuffer: CVImageBuffer, pts: CMTime, duration: CMTime) {
-        guard let session = compressionSession else { return }
+    @discardableResult
+    func encodeFrame(imageBuffer rawImageBuffer: CVImageBuffer, pts: CMTime, duration: CMTime) -> Bool {
+        guard let session = compressionSession else { return false }
         // Applied here rather than at either call site so the legacy path, the
         // ScreenCaptureKit path and the static-frame pump all get it for free.
         let imageBuffer: CVImageBuffer = (brightness < 0.999 ? dimmed(rawImageBuffer) : nil) ?? rawImageBuffer
+
+        // Keyframes exist to resync a struggling link, so neither gate may reject one.
+        let mustEncodeKeyframe = frameCount == 0 || pendingKeyFrameRequest
 
         // Flow control belongs BEFORE the encoder, not after it (SideScreen's design).
         // A frame skipped here was never encoded, so the next encoded frame still
@@ -332,12 +444,25 @@ class VideoEncoder {
         // receiver sees a briefly lower frame rate, which is invisible. Dropping an
         // already-encoded frame instead breaks the chain and pixelates the picture
         // until the next keyframe, which was the "flaky whenever the output moves".
-        // Keyframe requests always pass: they exist to resync a struggling link.
-        if frameCount > 0 && !pendingKeyFrameRequest && sendsInFlight >= 2 {
+        if !mustEncodeKeyframe && sendsInFlight >= 2 {
             adaptFrames += 1
             adaptDrops += 1
-            return
+            return false
         }
+
+        // Wired admission gate: bound how far ahead of the encoder the capture can run.
+        // Rejecting here (before VideoToolbox) keeps the reference chain intact; only a
+        // frame that was never submitted is dropped, never an already-encoded one.
+        encodeMetricsLock.lock()
+        if !mustEncodeKeyframe, let maximumFramesInFlight, encodeFramesInFlight >= maximumFramesInFlight {
+            encodeSourceDrops += 1
+            encodeMetricsLock.unlock()
+            return false
+        }
+        encodeFramesInFlight += 1
+        encodeMaxFramesInFlight = max(encodeMaxFramesInFlight, encodeFramesInFlight)
+        encodeMetricsLock.unlock()
+
         frameCount += 1
         // Advance the monotonic PTS clock the repeat pump derives its timestamps from.
         if pts.seconds.isFinite {
@@ -385,11 +510,24 @@ class VideoEncoder {
         )
         
         if status != noErr {
+             // VideoToolbox will not call back for a frame it refused, so release the
+             // in-flight slot here.
+             recordEncodeCompletion()
              LogManager.shared.log("VideoEncoder: Encode failed \(status)")
         }
+        return status == noErr
     }
-    
+
+    /// One in-flight slot was consumed by the frame; VideoToolbox calls back exactly once
+    /// per submitted frame, on success or failure.
+    private func recordEncodeCompletion() {
+        encodeMetricsLock.lock()
+        encodeFramesInFlight = max(0, encodeFramesInFlight - 1)
+        encodeMetricsLock.unlock()
+    }
+
     private func compressionCallback(status: OSStatus, flags: VTEncodeInfoFlags, sampleBuffer: CMSampleBuffer?) {
+        recordEncodeCompletion()
         guard let sampleBuffer = sampleBuffer, status == noErr else {
             return
         }
