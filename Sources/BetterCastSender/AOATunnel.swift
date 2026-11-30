@@ -948,6 +948,26 @@ final class AOATunnel {
         )
     }
 
+    /// I/O buffers for IOUSBHostPipe must come from the interface's allocator.
+    private func usbBuffer(capacity: Int) -> NSMutableData? {
+        lock.lock()
+        let iface = hostInterface
+        lock.unlock()
+        guard let iface, let buffer = try? iface.ioData(withCapacity: capacity) else { return nil }
+        buffer.length = capacity
+        return buffer
+    }
+
+    private func usbBuffer(copying bytes: Data) -> NSMutableData? {
+        guard let buffer = usbBuffer(capacity: bytes.count) else { return nil }
+        bytes.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                buffer.replaceBytes(in: NSRange(location: 0, length: bytes.count), withBytes: base)
+            }
+        }
+        return buffer
+    }
+
     private func currentOutboundPipe() -> IOUSBHostPipe? {
         lock.lock()
         defer { lock.unlock() }
@@ -1239,11 +1259,20 @@ final class AOATunnel {
             transfer.append(Self.encode(.ping, payload: pad))
         }
 
+        guard let buffer = usbBuffer(copying: transfer) else {
+            releaseOutSlot()
+            LogManager.shared.log("AOA: could not allocate a USB buffer for \(transfer.count) bytes")
+            return
+        }
         do {
+            // The buffer comes from the interface's I/O allocator (the pipe requires it)
+            // and is captured by the completion so it outlives the transfer. A temporary
+            // NSMutableData was released while USB was still reading it: random corruption.
             try pipe.enqueueIORequest(
-                with: NSMutableData(data: transfer),
+                with: buffer,
                 completionTimeout: 0
             ) { [weak self] status, _ in
+                withExtendedLifetime(buffer) {}
                 self?.releaseOutSlot()
                 if status != kIOReturnSuccess, status != Int32(kIOReturnAborted) {
                     LogManager.shared.log(String(
@@ -1289,7 +1318,10 @@ final class AOATunnel {
 
     private func enqueueInboundTransfer() {
         guard let pipe = currentInboundPipe(), isRunning else { return }
-        let buffer = NSMutableData(length: Self.inboundTransferSize)!
+        guard let buffer = usbBuffer(capacity: Self.inboundTransferSize) else {
+            LogManager.shared.log("AOA: could not allocate a USB read buffer")
+            return
+        }
 
         do {
             try pipe.enqueueIORequest(with: buffer, completionTimeout: 0) { [weak self] status, transferred in
