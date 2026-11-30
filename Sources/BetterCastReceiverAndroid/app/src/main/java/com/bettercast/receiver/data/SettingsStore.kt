@@ -12,6 +12,15 @@ enum class ThemeMode { SYSTEM, LIGHT, DARK }
 enum class StreamOrientation { AUTO, LANDSCAPE, PORTRAIT }
 
 /**
+ * How decoded frames reach the screen.
+ *
+ * [LOWEST_LATENCY] draws straight into a front-buffered layer (see FrontBufferVideoView):
+ * fastest, but fast motion can tear slightly. [SMOOTH] goes through a plain SurfaceView,
+ * which never tears and costs about 13 ms more delay.
+ */
+enum class VideoRenderMode { LOWEST_LATENCY, SMOOTH }
+
+/**
  * Persisted receiver preferences, mirroring the iOS settings screen.
  *
  * Backed by SharedPreferences and surfaced as StateFlows so both the settings tab and
@@ -29,6 +38,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AUTO_PIP = "autoPipEnabled"
         private const val KEY_THEME = "themeMode"
         private const val KEY_STREAM_ORIENTATION = "streamOrientation"
+        private const val KEY_VIDEO_RENDER_MODE = "videoRenderMode"
         private const val KEY_DONATE_SILENCED = "donatePromptSilenced"
         private const val KEY_LAUNCH_COUNT = "donatePromptLaunchCount"
 
@@ -81,9 +91,22 @@ class SettingsStore(context: Context) {
     )
     val streamOrientation: StateFlow<StreamOrientation> = _streamOrientation.asStateFlow()
 
+    // Front-buffered presentation is the default: on supported devices it is what the
+    // receiver has always done. The plain SurfaceView path is the opt-in for no tearing.
+    private val _videoRenderMode = MutableStateFlow(
+        runCatching { VideoRenderMode.valueOf(prefs.getString(KEY_VIDEO_RENDER_MODE, null) ?: "") }
+            .getOrDefault(VideoRenderMode.LOWEST_LATENCY)
+    )
+    val videoRenderMode: StateFlow<VideoRenderMode> = _videoRenderMode.asStateFlow()
+
     fun setStreamOrientation(value: StreamOrientation) {
         _streamOrientation.value = value
         prefs.edit().putString(KEY_STREAM_ORIENTATION, value.name).apply()
+    }
+
+    fun setVideoRenderMode(value: VideoRenderMode) {
+        _videoRenderMode.value = value
+        prefs.edit().putString(KEY_VIDEO_RENDER_MODE, value.name).apply()
     }
 
     fun setDeviceName(value: String) {

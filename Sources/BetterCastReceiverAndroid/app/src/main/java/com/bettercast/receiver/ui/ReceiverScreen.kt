@@ -1,7 +1,9 @@
 package com.bettercast.receiver.ui
 
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -33,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import android.Manifest
 import android.app.Activity
 import com.bettercast.receiver.data.StreamOrientation
+import com.bettercast.receiver.data.VideoRenderMode
 import androidx.lifecycle.Lifecycle
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalConfiguration
@@ -59,9 +62,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -95,6 +100,7 @@ import com.bettercast.receiver.ui.theme.BC
 import com.bettercast.receiver.ui.theme.BCType
 import com.bettercast.receiver.video.FrameDump
 import com.bettercast.receiver.video.FrontBufferVideoView
+import com.bettercast.receiver.video.frontBufferSupported
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
 import kotlinx.coroutines.delay
@@ -466,6 +472,21 @@ private fun ConnectedView(
     var cursorPos by remember { mutableStateOf(0.5f to 0.5f) }
     // The factory runs once, so keep a handle to push later setting changes into it.
     val touchHandlerRef = remember { mutableStateOf<TouchHandler?>(null) }
+    val renderMode by viewModel.settings.videoRenderMode.collectAsState()
+    // Hands the decoder from the outgoing video view to the incoming one when the display
+    // mode changes mid-stream, without ever pointing it at null (which stops the codec).
+    val videoSwap = remember { VideoViewSwap(viewModel.videoDecoder::setSurface) }
+    DisposableEffect(videoSwap) {
+        onDispose { videoSwap.releaseAll() }
+    }
+    // One line per live switch. The first composition is the initial mode, not a switch.
+    val previousMode = remember { mutableStateOf<VideoRenderMode?>(null) }
+    LaunchedEffect(renderMode) {
+        if (previousMode.value != null && previousMode.value != renderMode) {
+            Log.i("BCFront", "display mode → $renderMode (live switch)")
+        }
+        previousMode.value = renderMode
+    }
     var showStatus by remember { mutableStateOf(true) }
     // Bumped by the three-finger reveal, which re-runs the auto-hide timer.
     var revealTick by remember { mutableStateOf(0) }
@@ -512,104 +533,112 @@ private fun ConnectedView(
         // outright — letterboxing a 200dp window wastes most of it.
         val videoModifier = if (inPip) Modifier.fillMaxSize() else Modifier.size(videoW, videoH).align(Alignment.Center)
 
-        AndroidView(
-            factory = { context ->
-                // Opt-in only: FrameDump.dir is set by the debug-only provider, so this
-                // is always off in release builds even if the file somehow exists.
-                val frontBuffer = frontBufferRequested()
-                Log.i("BCFront", "front-buffer path ${if (frontBuffer) "ON" else "OFF"}")
-                if (frontBuffer) {
-                    FrontBufferVideoView(context).apply {
-                        // Tracks the FPS last pushed to the surface, so update() only
-                        // re-applies when the negotiated rate actually changes.
-                        tag = streamFps
-                        val touchHandler = TouchHandler(surfaceView) { event ->
-                            viewModel.sendInputEvent(event)
-                        }
-                        touchHandler.onThreeFingerTap = {
-                            controlsHidden = false
-                            revealTick++
-                        }
-                        touchHandler.onCursorMoved = { x, y -> cursorPos = x to y }
-                        touchHandler.cursorMode = cursorMode
-                        touchHandlerRef.value = touchHandler
-
-                        // The view is already shaped to the stream, exactly like the
-                        // SurfaceView path, so the video rect is the whole surface.
-                        onSurfaceSizeChanged = { view, width, height ->
-                            configureRefreshRate(view, latestStreamFps.value)
-                            touchHandler.updateVideoRect(0f, 0f, width.toFloat(), height.toFloat())
-                        }
-                        onDecoderSurfaceChanged = { surface ->
-                            viewModel.videoDecoder.setSurface(surface)
-                        }
-                        start()
-                    }
-                } else {
-                    SurfaceView(context).apply {
-                        // Tracks the FPS last pushed to the surface, so update() only
-                        // re-applies when the negotiated rate actually changes.
-                        tag = streamFps
-                        // Touches map to the surface, and the surface is now exactly the
-                        // video rect, so the normalised coordinates are correct in both
-                        // fit and fill without any extra letterbox arithmetic.
-                        val touchHandler = TouchHandler(this) { event ->
-                            viewModel.sendInputEvent(event)
-                        }
-                        touchHandler.onThreeFingerTap = {
-                            controlsHidden = false
-                            revealTick++
-                        }
-                        touchHandler.onCursorMoved = { x, y -> cursorPos = x to y }
-                        touchHandler.cursorMode = cursorMode
-                        touchHandlerRef.value = touchHandler
-
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                configureRefreshRate(this@apply, latestStreamFps.value)
-                                viewModel.videoDecoder.setSurface(holder.surface)
+        // Keyed on the display mode: a change mid-stream rebuilds only the video view.
+        // The old view is not released here — VideoViewSwap keeps it alive until the new
+        // surface is ready and the decoder has been handed over. See VideoViewSwap.
+        key(renderMode) {
+            AndroidView(
+                factory = { context ->
+                    // Opt-in only: FrameDump.dir is set by the debug-only provider, so this
+                    // is always off in release builds even if the file somehow exists.
+                    val frontBuffer = useFrontBuffer(renderMode)
+                    Log.i("BCFront", "front-buffer path ${if (frontBuffer) "ON" else "OFF"}")
+                    if (frontBuffer) {
+                        FrontBufferVideoView(context).apply {
+                            // Tracks the FPS last pushed to the surface, so update() only
+                            // re-applies when the negotiated rate actually changes.
+                            tag = streamFps
+                            val touchHandler = TouchHandler(surfaceView) { event ->
+                                viewModel.sendInputEvent(event)
                             }
+                            touchHandler.onThreeFingerTap = {
+                                controlsHidden = false
+                                revealTick++
+                            }
+                            touchHandler.onCursorMoved = { x, y -> cursorPos = x to y }
+                            touchHandler.cursorMode = cursorMode
+                            touchHandlerRef.value = touchHandler
 
-                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                                configureRefreshRate(this@apply, latestStreamFps.value)
+                            // The view is already shaped to the stream, exactly like the
+                            // SurfaceView path, so the video rect is the whole surface.
+                            onSurfaceSizeChanged = { view, width, height ->
+                                configureRefreshRate(view, latestStreamFps.value)
                                 touchHandler.updateVideoRect(0f, 0f, width.toFloat(), height.toFloat())
                             }
-
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                viewModel.videoDecoder.setSurface(null)
+                            onDecoderSurfaceChanged = { surface ->
+                                // Null only means "this view has nothing yet". Handing that
+                                // to the decoder would stop the codec mid-switch, so wait
+                                // for the real surface.
+                                if (surface != null) videoSwap.onSurfaceReady(this, surface)
                             }
-                        })
+                            start()
+                        }
+                    } else {
+                        SurfaceView(context).apply {
+                            // Tracks the FPS last pushed to the surface, so update() only
+                            // re-applies when the negotiated rate actually changes.
+                            tag = streamFps
+                            // Touches map to the surface, and the surface is now exactly the
+                            // video rect, so the normalised coordinates are correct in both
+                            // fit and fill without any extra letterbox arithmetic.
+                            val touchHandler = TouchHandler(this) { event ->
+                                viewModel.sendInputEvent(event)
+                            }
+                            touchHandler.onThreeFingerTap = {
+                                controlsHidden = false
+                                revealTick++
+                            }
+                            touchHandler.onCursorMoved = { x, y -> cursorPos = x to y }
+                            touchHandler.cursorMode = cursorMode
+                            touchHandlerRef.value = touchHandler
+
+                            holder.addCallback(object : SurfaceHolder.Callback {
+                                override fun surfaceCreated(holder: SurfaceHolder) {
+                                    configureRefreshRate(this@apply, latestStreamFps.value)
+                                    videoSwap.onSurfaceReady(this@apply, holder.surface)
+                                }
+
+                                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                    configureRefreshRate(this@apply, latestStreamFps.value)
+                                    touchHandler.updateVideoRect(0f, 0f, width.toFloat(), height.toFloat())
+                                }
+
+                                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                    // A view retired by a live display-mode switch must not
+                                    // stop the codec: its replacement surface is on the way.
+                                    videoSwap.onSurfaceDestroyed(this@apply)
+                                }
+                            })
+                        }
                     }
-                }
-            },
-            update = { view ->
-                touchHandlerRef.value?.cursorMode = cursorMode
-                if (view.tag != streamFps) {
-                    view.tag = streamFps
-                    when (view) {
-                        is FrontBufferVideoView -> configureRefreshRate(view.surfaceView, streamFps)
-                        is SurfaceView -> configureRefreshRate(view, streamFps)
+                },
+                update = { view ->
+                    touchHandlerRef.value?.cursorMode = cursorMode
+                    if (view.tag != streamFps) {
+                        view.tag = streamFps
+                        when (view) {
+                            is FrontBufferVideoView -> configureRefreshRate(view.surfaceView, streamFps)
+                            is SurfaceView -> configureRefreshRate(view, streamFps)
+                        }
                     }
-                }
-            },
-            onRelease = { view ->
-                (view as? FrontBufferVideoView)?.release()
-            },
-            modifier = videoModifier
-                // Where the video actually sits on screen. PiP animates the window out of
-                // this rect, and it moves with the aspect mode, so report every layout.
-                .onGloballyPositioned { coords ->
-                    val position = coords.localToWindow(Offset.Zero)
-                    viewModel.setVideoRect(
-                        Rect(
-                            position.x.toInt(),
-                            position.y.toInt(),
-                            position.x.toInt() + coords.size.width,
-                            position.y.toInt() + coords.size.height
+                },
+                onRelease = { view -> videoSwap.onViewReleased(view) },
+                modifier = videoModifier
+                    // Where the video actually sits on screen. PiP animates the window out of
+                    // this rect, and it moves with the aspect mode, so report every layout.
+                    .onGloballyPositioned { coords ->
+                        val position = coords.localToWindow(Offset.Zero)
+                        viewModel.setVideoRect(
+                            Rect(
+                                position.x.toInt(),
+                                position.y.toInt(),
+                                position.x.toInt() + coords.size.width,
+                                position.y.toInt() + coords.size.height
+                            )
                         )
-                    )
-                }
-        )
+                    }
+            )
+        }
 
         // Trackpad pointer. Drawn over the video rather than moved on the Mac, because
         // the Mac's own cursor is only visible once it has been told where to go — and
@@ -727,28 +756,108 @@ private fun ConnectedView(
 }
 
 /**
- * Reads the opt-in switch for front-buffered video.
+ * Whether the chosen display mode should present through [FrontBufferVideoView].
  *
- * The marker lives in the app's filesDir, which is only handed to [FrameDump] by the
- * debug-only content provider (and the bench activity). In a release build [FrameDump.dir]
- * is null, so this is always false there. API 29 is the floor for
- * [androidx.graphics.lowlatency.GLFrontBufferedRenderer].
- */
-/**
  * Front-buffered video is the default wherever the GPU/display offer front-buffer layers:
  * on the Tab S10 Ultra it skips SurfaceFlinger's ~21 ms queue (decoded → on screen) and
- * felt clearly faster with no visible tearing. Debug builds can opt out for A/B tests by
- * creating files/bc_frontbuffer_off.
+ * felt clearly faster with no visible tearing. Only the lowest-latency mode asks for it;
+ * [VideoRenderMode.SMOOTH] always uses the plain SurfaceView path.
+ *
+ * Debug builds can opt out for A/B tests by creating files/bc_frontbuffer_off. That marker
+ * lives in the app's filesDir, which is only handed to [FrameDump] by the debug-only
+ * content provider (and the bench activity), so in a release build [FrameDump.dir] is null
+ * and the marker cannot be consulted at all.
  */
-private fun frontBufferRequested(): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
-    FrameDump.dir?.let { if (File(it, "bc_frontbuffer_off").exists()) return false }
-    val usage = android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or
-        android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
-        android.hardware.HardwareBuffer.USAGE_FRONT_BUFFER
-    return android.hardware.HardwareBuffer.isSupported(
-        16, 16, android.hardware.HardwareBuffer.RGBA_8888, 1, usage
-    )
+private fun useFrontBuffer(mode: VideoRenderMode): Boolean {
+    if (mode != VideoRenderMode.LOWEST_LATENCY) return false
+    if (!frontBufferSupported()) return false
+    return FrameDump.dir?.let { !File(it, "bc_frontbuffer_off").exists() } ?: true
+}
+
+/**
+ * Moves the decoder from the outgoing video view to the incoming one on a live
+ * display-mode change.
+ *
+ * Compose disposes the old AndroidView before it composes the replacement, so the old view
+ * has to outlive its own removal: releasing it straight away would call
+ * VideoDecoder.setSurface(null), which stops the codec and leaves the new view black. The
+ * order here is always
+ *
+ *   1. the replacement view exists and reports its surface,
+ *   2. the decoder is pointed at that surface (live setOutputSurface + keyframe request),
+ *   3. only then is the old view/renderer released.
+ *
+ * The decoder is never pointed at null in between. (The old view's own teardown is
+ * silenced, and a destroyed SurfaceView surface is ignored while it is retired.)
+ */
+private class VideoViewSwap(private val setDecoderSurface: (Surface?) -> Unit) {
+
+    /**
+     * Views that left the composition. Kept for identity checks even after release:
+     * a detached SurfaceView's surfaceDestroyed can arrive after the hand-over.
+     */
+    private val retired = mutableSetOf<View>()
+
+    /** Retired views whose renderer still needs releasing. */
+    private val pendingRelease = mutableListOf<View>()
+
+    /** The view the decoder is currently rendering into. */
+    private var active: View? = null
+
+    /** Set once the stream view is leaving the composition for good. */
+    private var closed = false
+
+    /** A replacement surface arrived: hand the decoder over, then drop the old views. */
+    fun onSurfaceReady(view: View, surface: Surface) {
+        if (closed) return
+        active = view
+        setDecoderSurface(surface)
+        releaseRetired()
+    }
+
+    /** The view is going away through Compose: wait for the replacement before teardown. */
+    fun onViewReleased(view: View) {
+        silence(view)
+        if (view === active) active = null
+        retired += view
+        if (closed) {
+            release(view)
+        } else {
+            pendingRelease += view
+        }
+    }
+
+    /** SurfaceView's surface is gone; only pause the decoder when this is not a switch. */
+    fun onSurfaceDestroyed(view: View) {
+        if (closed || view in retired) return
+        // Not a retired view: the stream UI really is gone (screen closed, PiP teardown).
+        setDecoderSurface(null)
+    }
+
+    /** The whole stream UI is leaving: release everything and pause the decoder as before. */
+    fun releaseAll() {
+        if (closed) return
+        closed = true
+        active?.let { silence(it) }
+        active = null
+        releaseRetired()
+        setDecoderSurface(null)
+    }
+
+    private fun releaseRetired() {
+        if (pendingRelease.isEmpty()) return
+        pendingRelease.forEach { release(it) }
+        pendingRelease.clear()
+    }
+
+    private fun release(view: View) {
+        (view as? FrontBufferVideoView)?.release()
+    }
+
+    /** Keep the view's own teardown from touching the decoder. */
+    private fun silence(view: View) {
+        (view as? FrontBufferVideoView)?.onDecoderSurfaceChanged = null
+    }
 }
 
 /**

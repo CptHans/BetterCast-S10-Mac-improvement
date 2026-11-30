@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.PictureInPicture
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VolumeUp
@@ -67,6 +68,7 @@ import com.bettercast.receiver.BuildConfig
 import com.bettercast.receiver.R
 import com.bettercast.receiver.data.StreamOrientation
 import com.bettercast.receiver.data.ThemeMode
+import com.bettercast.receiver.data.VideoRenderMode
 import com.bettercast.receiver.ui.components.DisclosureRow
 import com.bettercast.receiver.ui.components.RowDivider
 import com.bettercast.receiver.ui.components.BCHeader
@@ -77,6 +79,7 @@ import com.bettercast.receiver.ui.components.StepCard
 import com.bettercast.receiver.ui.components.ToggleRow
 import com.bettercast.receiver.ui.theme.BC
 import com.bettercast.receiver.ui.theme.BCType
+import com.bettercast.receiver.video.frontBufferSupported
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
 
@@ -316,6 +319,10 @@ private fun SettingsTab(viewModel: ReceiverViewModel, onShowSetup: () -> Unit) {
     val cursorMode by settings.cursorMode.collectAsState()
     val themeMode by settings.themeMode.collectAsState()
     val streamOrientation by settings.streamOrientation.collectAsState()
+    val videoRenderMode by settings.videoRenderMode.collectAsState()
+    // Front-buffer layers are API 33+ and GPU-dependent. Without them there is only one
+    // rendering path, so the Display mode row is not shown at all.
+    val frontBufferAvailable = remember { frontBufferSupported() }
     val autoPipEnabled by settings.autoPipEnabled.collectAsState()
     val state by viewModel.state.collectAsState()
 
@@ -406,6 +413,33 @@ private fun SettingsTab(viewModel: ReceiverViewModel, onShowSetup: () -> Unit) {
                     )
                 }
             )
+            if (frontBufferAvailable) {
+                RowDivider()
+                SegmentedRow(
+                    icon = Icons.Filled.Speed,
+                    iconColor = BC.primaryDim,
+                    title = stringResource(R.string.setting_display_mode),
+                    // The explanation follows the choice, so both one-liners are visible
+                    // in turn without turning the row into a wall of text.
+                    description = stringResource(
+                        if (videoRenderMode == VideoRenderMode.LOWEST_LATENCY) {
+                            R.string.display_mode_lowest_latency_desc
+                        } else {
+                            R.string.display_mode_smooth_desc
+                        }
+                    ),
+                    options = listOf(
+                        stringResource(R.string.display_mode_lowest_latency),
+                        stringResource(R.string.display_mode_smooth)
+                    ),
+                    selectedIndex = if (videoRenderMode == VideoRenderMode.LOWEST_LATENCY) 0 else 1,
+                    onSelect = {
+                        settings.setVideoRenderMode(
+                            if (it == 0) VideoRenderMode.LOWEST_LATENCY else VideoRenderMode.SMOOTH
+                        )
+                    }
+                )
+            }
             RowDivider()
             SegmentedRow(
                 icon = Icons.Filled.AspectRatio,

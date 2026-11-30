@@ -148,4 +148,9 @@
     <string name="rotation_landscape">Landscape</string>
     <string name="rotation_portrait">Portrait</string>
     <string name="rotation_auto">Auto</string>
+    <string name="setting_display_mode">Display mode</string>
+    <string name="display_mode_lowest_latency">Lowest latency</string>
+    <string name="display_mode_lowest_latency_desc">Frames go straight to the screen. Fastest; fast motion can tear slightly.</string>
+    <string name="display_mode_smooth">Smooth</string>
+    <string name="display_mode_smooth_desc">No tearing, about 13 ms more delay.</string>
 </resources>
