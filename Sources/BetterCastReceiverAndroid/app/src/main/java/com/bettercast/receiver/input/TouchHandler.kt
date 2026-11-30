@@ -7,7 +7,6 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.GestureDetector
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.View
 import kotlin.math.abs
 
@@ -19,7 +18,6 @@ class TouchHandler(
     companion object {
         private const val TAG = "TouchHandler"
         private const val TAP_DELAY_MS = 50L
-        private const val SCROLL_SCALE_FACTOR = 0.5
 
         /** Matches `cursorSensitivity` in the iOS renderer, so both feel the same. */
         private const val CURSOR_SENSITIVITY = 1.5
@@ -170,26 +168,54 @@ class TouchHandler(
         }
     })
 
-    private val scaleDetector = ScaleGestureDetector(view.context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            // Pinch-to-zoom: send as scroll with keyCode=1 (zoom mode)
-            val scaleFactor = detector.scaleFactor
-            val deltaY = ((scaleFactor - 1.0f) * 100).toDouble()
-            val (nx, ny) = actionPoint(detector.focusX, detector.focusY)
-            if (nx < 0) return false
+    /**
+     * Native trackpad gestures (CONTRACT.md §4): the first of scroll/magnify/rotate
+     * to cross its threshold owns the gesture until both fingers lift.
+     */
+    private val twoFingerGesture = TwoFingerGestureRecognizer(
+        object : TwoFingerGestureRecognizer.Listener {
+            override fun onScroll(
+                centroidX: Float,
+                centroidY: Float,
+                deltaX: Double,
+                deltaY: Double
+            ) {
+                lastTwoFingerScrollX = centroidX
+                lastTwoFingerScrollY = centroidY
+                val (nx, ny) = actionPoint(centroidX, centroidY)
+                if (nx < 0) return
+                onInputEvent(InputEvent.scroll(nx, ny, deltaX, deltaY))
+            }
 
-            val event = InputEvent(
-                type = InputEvent.TYPE_SCROLL_WHEEL,
-                x = nx, y = ny,
-                keyCode = 1, // pinch-to-zoom mode
-                deltaX = 0.0,
-                deltaY = deltaY,
-                eventId = InputEvent.nextId()
-            )
-            onInputEvent(event)
-            return true
+            override fun onPinch(
+                phase: Int,
+                centroidX: Float,
+                centroidY: Float,
+                delta: Double
+            ) {
+                // keyCode 1 + phase = magnify (deltaY is the per-step magnification).
+                val (nx, ny) = actionPoint(centroidX, centroidY)
+                if (nx < 0) return
+                onInputEvent(
+                    InputEvent.scrollGesture(1, nx, ny, 0.0, delta, phase)
+                )
+            }
+
+            override fun onRotate(
+                phase: Int,
+                centroidX: Float,
+                centroidY: Float,
+                deltaDegrees: Double
+            ) {
+                // keyCode 2 + phase = rotate, counter-clockwise positive (deltaX).
+                val (nx, ny) = actionPoint(centroidX, centroidY)
+                if (nx < 0) return
+                onInputEvent(
+                    InputEvent.scrollGesture(2, nx, ny, deltaDegrees, 0.0, phase)
+                )
+            }
         }
-    })
+    )
 
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -260,7 +286,6 @@ class TouchHandler(
         } else {
             fingerDetectorsActive = true
         }
-        scaleDetector.onTouchEvent(event)
         gestureDetector.onTouchEvent(event)
 
         val pointerCount = event.pointerCount
@@ -271,25 +296,23 @@ class TouchHandler(
                     isTwoFingerDragging = true
                     lastTwoFingerScrollX = (event.getX(0) + event.getX(1)) / 2
                     lastTwoFingerScrollY = (event.getY(0) + event.getY(1)) / 2
+                    twoFingerGesture.start(
+                        event.getX(0),
+                        event.getY(0),
+                        event.getX(1),
+                        event.getY(1)
+                    )
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
                 if (isTwoFingerDragging && pointerCount >= 2) {
-                    val currentX = (event.getX(0) + event.getX(1)) / 2
-                    val currentY = (event.getY(0) + event.getY(1)) / 2
-
-                    val dx = (currentX - lastTwoFingerScrollX) * SCROLL_SCALE_FACTOR
-                    val dy = (currentY - lastTwoFingerScrollY) * SCROLL_SCALE_FACTOR
-
-                    if (abs(dx) > 1 || abs(dy) > 1) {
-                        val (nx, ny) = actionPoint(currentX, currentY)
-                        if (nx >= 0) {
-                            onInputEvent(InputEvent.scroll(nx, ny, dx, dy))
-                        }
-                        lastTwoFingerScrollX = currentX
-                        lastTwoFingerScrollY = currentY
-                    }
+                    twoFingerGesture.move(
+                        event.getX(0),
+                        event.getY(0),
+                        event.getX(1),
+                        event.getY(1)
+                    )
                 } else if (isLongPressDragging && pointerCount == 1) {
                     if (cursorMode) {
                         // Long-press drag has no translation of its own, so track the
@@ -309,11 +332,14 @@ class TouchHandler(
 
             MotionEvent.ACTION_POINTER_UP -> {
                 if (pointerCount == 2) {
-                    // Two-finger tap detection: if minimal movement, it's a right-click
+                    // Two-finger tap detection: if minimal movement, it's a right-click.
+                    // A locked scroll/pinch/rotate is a gesture, not a tap.
                     if (isTwoFingerDragging) {
                         val totalMove = abs(event.getX(0) - lastTwoFingerScrollX) +
                                 abs(event.getY(0) - lastTwoFingerScrollY)
-                        if (totalMove < 30) {
+                        if (twoFingerGesture.mode == TwoFingerGestureRecognizer.Mode.NONE &&
+                            totalMove < 30
+                        ) {
                             // Two-finger tap = right click
                             val midX = (event.getX(0) + event.getX(1)) / 2
                             val midY = (event.getY(0) + event.getY(1)) / 2
@@ -325,12 +351,13 @@ class TouchHandler(
                                 }, TAP_DELAY_MS)
                             }
                         }
+                        twoFingerGesture.end()
                     }
                     isTwoFingerDragging = false
                 }
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
                 if (isLongPressDragging) {
                     val (nx, ny) = actionPoint(event.x, event.y)
                     if (nx >= 0) {
@@ -338,6 +365,21 @@ class TouchHandler(
                     }
                     isLongPressDragging = false
                 }
+                if (isTwoFingerDragging) {
+                    twoFingerGesture.end()
+                }
+                isTwoFingerDragging = false
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                if (isLongPressDragging) {
+                    val (nx, ny) = actionPoint(event.x, event.y)
+                    if (nx >= 0) {
+                        onInputEvent(InputEvent.leftMouseUp(nx, ny))
+                    }
+                    isLongPressDragging = false
+                }
+                twoFingerGesture.cancel()
                 isTwoFingerDragging = false
             }
         }
@@ -385,9 +427,11 @@ class TouchHandler(
             if (nx >= 0) onInputEvent(InputEvent.leftMouseUp(nx, ny))
             isLongPressDragging = false
         }
+        // A locked magnify/rotate must be closed with phase 8 before pen input resumes.
+        twoFingerGesture.cancel()
         isTwoFingerDragging = false
 
-        // Tell both detectors the gesture is dead, otherwise a pending long-press or
+        // Tell the detector the gesture is dead, otherwise a pending long-press or
         // single-tap confirmation timer can still fire after pen input takes over.
         if (fingerDetectorsActive) {
             val cancelEvent = MotionEvent.obtain(
@@ -399,7 +443,6 @@ class TouchHandler(
                 0
             )
             try {
-                scaleDetector.onTouchEvent(cancelEvent)
                 gestureDetector.onTouchEvent(cancelEvent)
             } finally {
                 cancelEvent.recycle()

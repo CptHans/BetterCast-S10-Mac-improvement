@@ -19,7 +19,9 @@ data class InputEvent(
     val azimuth: Double? = null,
     val inRange: Boolean? = null,
     val eraser: Boolean? = null,
-    val clickCount: Int? = null
+    val clickCount: Int? = null,
+    /** Native gesture phase (1 began, 2 changed, 4 ended, 8 cancelled); null for legacy events. */
+    val phase: Int? = null
 ) {
     companion object {
         /** Wire format: never emit null/default stylus fields so older Macs still decode. */
@@ -118,6 +120,22 @@ data class InputEvent(
             x = x, y = y,
             keyCode = 0, deltaX = deltaX, deltaY = deltaY,
             eventId = nextId()
+        )
+
+        /** Native magnify (keyCode 1) or rotate (keyCode 2) scroll-wheel event. */
+        fun scrollGesture(
+            keyCode: Int,
+            x: Double,
+            y: Double,
+            deltaX: Double,
+            deltaY: Double,
+            phase: Int
+        ): InputEvent = InputEvent(
+            type = TYPE_SCROLL_WHEEL,
+            x = x, y = y,
+            keyCode = keyCode, deltaX = deltaX, deltaY = deltaY,
+            eventId = nextId(),
+            phase = phase
         )
 
         fun stylus(
