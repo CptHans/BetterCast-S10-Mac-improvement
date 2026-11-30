@@ -651,7 +651,10 @@ final class AOATunnel {
             return false
         }
 
-        var device: UnsafeMutablePointer<IOUSBDeviceInterface100>?
+        // QueryInterface hands back an interface pointer to a pointer to the vtable
+        // (IOUSBDeviceInterface**). Storing it as a single pointer made `pointee` read the
+        // vtable pointer as the table and jump to garbage (EXC_ARM_DA_ALIGN on connect).
+        var device: UnsafeMutablePointer<UnsafeMutablePointer<IOUSBDeviceInterface100>?>?
         let queried = withUnsafeMutablePointer(to: &device) { out -> IOReturn in
             plug.pointee.QueryInterface(
                 plugin,
@@ -659,14 +662,14 @@ final class AOATunnel {
                 UnsafeMutableRawPointer(out).assumingMemoryBound(to: UnsafeMutableRawPointer?.self)
             )
         }
-        guard queried == kIOReturnSuccess, let dev = device else {
+        guard queried == kIOReturnSuccess, let dev = device, let vtable = dev.pointee?.pointee else {
             LogManager.shared.log(String(format: "AOA: IOUSBDeviceInterface unavailable (0x%08X)", UInt32(bitPattern: queried)))
             _ = plug.pointee.Release(plugin)
             IODestroyPlugInInterface(plugin)
             return false
         }
 
-        let opened = dev.pointee.USBDeviceOpen(dev)
+        let opened = vtable.USBDeviceOpen(dev)
         if opened != kIOReturnSuccess {
             // Some adb transports leave the device user client open without
             // exclusive access; DeviceRequest can still work, so try anyway.
@@ -677,9 +680,9 @@ final class AOATunnel {
 
         defer {
             if opened == kIOReturnSuccess {
-                _ = dev.pointee.USBDeviceClose(dev)
+                _ = vtable.USBDeviceClose(dev)
             }
-            _ = dev.pointee.Release(dev)
+            _ = vtable.Release(dev)
             _ = plug.pointee.Release(plugin)
             IODestroyPlugInInterface(plugin)
         }
@@ -692,7 +695,7 @@ final class AOATunnel {
             raw.wIndex = request.wIndex
             raw.wLength = request.wLength
             raw.pData = data?.mutableBytes
-            let result = dev.pointee.DeviceRequest(dev, &raw)
+            let result = vtable.DeviceRequest(dev, &raw)
             return (result, Int(raw.wLenDone))
         }
     }
