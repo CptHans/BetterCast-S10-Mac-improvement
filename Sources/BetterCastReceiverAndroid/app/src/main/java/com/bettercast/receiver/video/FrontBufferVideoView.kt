@@ -366,16 +366,18 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
     private val vsyncAligned: Boolean
         get() = alignedFlagCache.get()
     private val alignedFlagCache = object {
-        @Volatile var value = true
+        @Volatile var value = false
         @Volatile var checkedNs = 0L
         fun get(): Boolean {
             val now = SystemClock.elapsedRealtimeNanos()
             if (now - checkedNs > 1_000_000_000L) {
                 checkedNs = now
                 val dir = com.bettercast.receiver.video.FrameDump.dir
-                // Default ON; debug builds can switch it off with files/bc_fb_vsync_off and
-                // tune the start offset (µs after the refresh begins) in files/bc_fb_offset_us.
-                value = dir == null || !java.io.File(dir, "bc_fb_vsync_off").exists()
+                // Default OFF: tried on the Tab S10 Ultra (2026-12-01) it still tore (Mali draws in
+                // tiles, and refresh timestamps are only ~ms precise) and coalescing frames made
+                // motion feel below 120 Hz. Debug opt-in: files/bc_fb_vsync_on; start offset
+                // (µs after the refresh begins) in files/bc_fb_offset_us.
+                value = dir != null && java.io.File(dir, "bc_fb_vsync_on").exists()
                 offsetNs = dir?.let { java.io.File(it, "bc_fb_offset_us") }
                     ?.takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()?.times(1000)
                     ?: DEFAULT_START_OFFSET_NS
