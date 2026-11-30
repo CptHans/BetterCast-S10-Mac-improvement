@@ -65,6 +65,7 @@ class TcpClient {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     var onFrameReceived: ((ByteArray) -> Unit)? = null
+    var onStreamFpsReceived: ((Int) -> Unit)? = null
 
     /** The port the server is listening on (0 = not yet bound) */
     var listeningPort: Int = 0
@@ -157,7 +158,7 @@ class TcpClient {
     }
 
     /**
-     * Check if a frame contains a keyframe (IDR NALU type 5) or SPS (type 7).
+     * Check if a frame contains an H.264 IDR/SPS or an HEVC IRAP/VPS/SPS.
      * Frame format: [8 bytes PTS][4-byte NALU length][NALU data]...
      */
     private fun isKeyframe(frameData: ByteArray): Boolean {
@@ -170,8 +171,14 @@ class TcpClient {
                     (frameData[offset + 3].toInt() and 0xFF)
             offset += 4
             if (naluLen <= 0 || offset + naluLen > frameData.size) break
-            val naluType = frameData[offset].toInt() and 0x1F
-            if (naluType == 5 || naluType == 7) return true // IDR or SPS
+            val header = frameData[offset].toInt() and 0xFF
+            val avcType = header and 0x1F
+            val hevcType = (header and 0x7E) ushr 1
+            if (avcType == 5 || avcType == 7 || hevcType in 16..23 || header == 0x40 ||
+                hevcType == 33
+            ) {
+                return true
+            }
             offset += naluLen
         }
         return false
@@ -201,7 +208,7 @@ class TcpClient {
                     input.readFully(buffer)
 
                     // Check for type byte prefix (added with audio streaming)
-                    // 0x01 = video, 0x02 = audio
+                    // 0x01 = video, 0x02 = audio, 0x03 = stream FPS
                     if (buffer.isNotEmpty()) {
                         val typeByte = buffer[0].toInt() and 0xFF
                         if (typeByte == 0x01 && buffer.size > 1) {
@@ -222,6 +229,16 @@ class TcpClient {
                                 Log.i(TAG, "Audio packet #$audioCount: ${audioData.size} bytes")
                             }
                             onAudioReceived?.invoke(audioData)
+                            continue
+                        } else if (typeByte == 0x03 && buffer.size == 3) {
+                            val fps = ((buffer[1].toInt() and 0xFF) shl 8) or
+                                    (buffer[2].toInt() and 0xFF)
+                            if (fps !in setOf(30, 60, 120)) {
+                                Log.w(TAG, "Ignoring unsupported stream FPS control: ${fps}Hz")
+                                continue
+                            }
+                            Log.i(TAG, "Stream FPS control received: ${fps}Hz")
+                            onStreamFpsReceived?.invoke(fps)
                             continue
                         }
                     }

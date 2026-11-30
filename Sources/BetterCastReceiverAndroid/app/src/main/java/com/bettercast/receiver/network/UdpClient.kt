@@ -50,6 +50,7 @@ class UdpClient(private val port: Int) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     var onFrameReassembled: ((ByteArray) -> Unit)? = null
+    var onStreamFpsReceived: ((Int) -> Unit)? = null
     var onGapDetected: (() -> Unit)? = null
     var onSenderConnected: (() -> Unit)? = null
 
@@ -68,6 +69,7 @@ class UdpClient(private val port: Int) {
                 val packet = DatagramPacket(buffer, buffer.size)
 
                 while (isActive) {
+                    packet.length = buffer.size
                     sock.receive(packet)
 
                     // Track sender address for bidirectional communication
@@ -97,6 +99,17 @@ class UdpClient(private val port: Int) {
     }
 
     private fun handlePacket(data: ByteArray) {
+        if (data.size == 3 && (data[0].toInt() and 0xFF) == 0x03) {
+            val fps = ((data[1].toInt() and 0xFF) shl 8) or
+                (data[2].toInt() and 0xFF)
+            if (fps !in setOf(30, 60, 120)) {
+                Log.w(TAG, "Ignoring unsupported stream FPS control: ${fps}Hz")
+                return
+            }
+            Log.i(TAG, "Stream FPS control received: ${fps}Hz")
+            onStreamFpsReceived?.invoke(fps)
+            return
+        }
         if (data.size <= 8) return
 
         val header = ByteBuffer.wrap(data, 0, 8).order(ByteOrder.BIG_ENDIAN)

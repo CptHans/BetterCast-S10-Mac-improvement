@@ -35,6 +35,7 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import androidx.compose.ui.platform.LocalContext
 import android.os.Build
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
@@ -56,6 +57,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +87,7 @@ import com.bettercast.receiver.ui.theme.BCType
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 
 @Composable
 fun ReceiverScreen(
@@ -107,6 +110,7 @@ fun ReceiverScreen(
     }
     val statusMessage by viewModel.statusMessage.collectAsState()
     val deviceIp by viewModel.deviceIp.collectAsState()
+    val streamFps by viewModel.streamFps.collectAsState()
 
     Box(
         modifier = Modifier
@@ -134,6 +138,7 @@ fun ReceiverScreen(
                 ConnectedView(
                     viewModel = viewModel,
                     statusMessage = statusMessage,
+                    streamFps = streamFps,
                     navVisible = navVisible,
                     onToggleNav = onToggleNav,
                     onShowSetup = onShowSetup
@@ -419,6 +424,7 @@ private fun ReconnectingView(statusMessage: String, onBack: () -> Unit) {
 private fun ConnectedView(
     viewModel: ReceiverViewModel,
     statusMessage: String,
+    streamFps: Int,
     navVisible: Boolean,
     onToggleNav: () -> Unit,
     onShowSetup: () -> Unit
@@ -433,6 +439,7 @@ private fun ConnectedView(
     var showStatus by remember { mutableStateOf(true) }
     // Bumped by the three-finger reveal, which re-runs the auto-hide timer.
     var revealTick by remember { mutableStateOf(0) }
+    val latestStreamFps = rememberUpdatedState(streamFps)
 
     val videoSize by viewModel.videoDecoder.videoSize.collectAsState()
 
@@ -467,6 +474,7 @@ private fun ConnectedView(
         AndroidView(
             factory = { context ->
                 SurfaceView(context).apply {
+                    tag = streamFps
                     // Touches map to the surface, and the surface is now exactly the
                     // video rect, so the normalised coordinates are correct in both
                     // fit and fill without any extra letterbox arithmetic.
@@ -483,10 +491,12 @@ private fun ConnectedView(
 
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
+                            configureRefreshRate(this@apply, latestStreamFps.value)
                             viewModel.videoDecoder.setSurface(holder.surface)
                         }
 
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            configureRefreshRate(this@apply, latestStreamFps.value)
                             touchHandler.updateVideoRect(0f, 0f, width.toFloat(), height.toFloat())
                         }
 
@@ -496,7 +506,13 @@ private fun ConnectedView(
                     })
                 }
             },
-            update = { touchHandlerRef.value?.cursorMode = cursorMode },
+            update = { view ->
+                touchHandlerRef.value?.cursorMode = cursorMode
+                if (view.tag != streamFps) {
+                    view.tag = streamFps
+                    configureRefreshRate(view, streamFps)
+                }
+            },
             modifier = videoModifier.align(Alignment.Center)
         )
 
@@ -606,6 +622,35 @@ private fun ConnectedView(
                 }
             }
         }
+    }
+}
+
+private fun configureRefreshRate(surfaceView: SurfaceView, streamFps: Int) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    val display = surfaceView.display ?: return
+    val surface = surfaceView.holder.surface
+    if (!surface.isValid) return
+    val refreshRate = display.supportedModes
+        .map { it.refreshRate }
+        .filter { it <= 120.0f + 0.01f }
+        .minByOrNull { abs(it - streamFps.toFloat()) }
+        ?: return
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            surface.setFrameRate(
+                refreshRate,
+                android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                android.view.Surface.CHANGE_FRAME_RATE_ALWAYS
+            )
+        } else {
+            surface.setFrameRate(
+                refreshRate,
+                android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+            )
+        }
+        Log.i("ReceiverScreen", "Requested Surface frame rate ${refreshRate}Hz for stream ${streamFps}Hz")
+    } catch (e: RuntimeException) {
+        Log.w("ReceiverScreen", "Surface frame-rate request unavailable", e)
     }
 }
 

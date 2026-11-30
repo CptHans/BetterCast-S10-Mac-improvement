@@ -1393,6 +1393,16 @@ struct DetailPanelView: View {
                     InfoTip(text: "Auto picks the best rate per connection (60). 30 saves bandwidth and battery. 120 is experimental for high-refresh receivers; needs a strong link and doubles bandwidth. Hit Apply Settings (or reconnect) to take effect.")
                 }
 
+                HStack {
+                    Picker("Bit Depth", selection: $client.selectedBitDepth) {
+                        ForEach(ColorDepth.allCases) { depth in Text(depth.label).tag(depth) }
+                    }
+                    .disabled(client.hdrEnabled)
+                    InfoTip(text: "HEVC Main10 enables 10-bit capture; HDR selects it automatically. H.264 remains 8-bit.")
+                }
+                Toggle("Wide Color SDR", isOn: $client.wideColorGamut)
+                Toggle("HDR (BT.2020 PQ)", isOn: $client.hdrEnabled)
+
                 if client.isConnected {
                     LabeledContent("Transfer Speed") {
                         Text(client.transferRate)
@@ -2844,6 +2854,19 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     /// 120 also creates the virtual display at 120Hz for receivers with high-refresh panels.
     @Published var selectedFPS: Int = (UserDefaults.standard.object(forKey: SettingsKey.fps) as? Int) ?? 0 {
         didSet { UserDefaults.standard.set(selectedFPS, forKey: SettingsKey.fps) }
+    }
+
+    private static let bitDepthKey = "setting.bitDepth"
+    private static let wideColorKey = "setting.wideColorGamut"
+    private static let hdrKey = "setting.hdr"
+    @Published var selectedBitDepth: ColorDepth = ColorDepth(rawValue: UserDefaults.standard.object(forKey: bitDepthKey) as? Int ?? 8) ?? .eightBit {
+        didSet { UserDefaults.standard.set(selectedBitDepth.rawValue, forKey: Self.bitDepthKey); if hdrEnabled && selectedBitDepth != .tenBit { selectedBitDepth = .tenBit } }
+    }
+    @Published var wideColorGamut: Bool = UserDefaults.standard.bool(forKey: wideColorKey) {
+        didSet { UserDefaults.standard.set(wideColorGamut, forKey: Self.wideColorKey) }
+    }
+    @Published var hdrEnabled: Bool = UserDefaults.standard.bool(forKey: hdrKey) {
+        didSet { UserDefaults.standard.set(hdrEnabled, forKey: Self.hdrKey); if hdrEnabled { selectedBitDepth = .tenBit } }
     }
 
     // Manual Interface Toggle — default Auto so Windows/Linux/Android receivers work out of the box
@@ -4980,8 +5003,25 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
     }
 
+    /// Android control packet: [length][0x03][big-endian UInt16 FPS].  Loopback is
+    /// deliberately included because both USB and WiFi ADB terminate on localhost.
+    private func sendStreamFPSControl(_ fps: Int, to pipeline: ConnectionPipeline, useTCP: Bool) {
+        let name = pipeline.service.name.lowercased()
+        guard name.contains("android") || pipeline.isLoopback else { return }
+        var value = UInt16(max(1, min(fps, Int(UInt16.max)))).bigEndian
+        var payload = Data([0x03])
+        payload.append(Data(bytes: &value, count: 2))
+        guard useTCP else { pipeline.connection.send(content: payload, completion: .contentProcessed { _ in }); return }
+        var length = UInt32(payload.count).bigEndian
+        var packet = Data(bytes: &length, count: 4); packet.append(payload)
+        pipeline.connection.send(content: packet, completion: .contentProcessed { error in
+            if let error { LogManager.shared.log("Sender: FPS control send error to \(pipeline.service.name): \(error)") }
+        })
+        LogManager.shared.log("Sender: Stream FPS control \(fps) FPS → \(pipeline.service.name)")
+    }
+
     func startPipeline(for connectionId: UUID) {
-        guard pipelines[connectionId] != nil else { return }
+        guard let pipeline = pipelines[connectionId] else { return }
 
         let serviceName = pipelines[connectionId]?.service.name ?? "unknown"
         LogManager.shared.log("Sender: Starting pipeline for \(serviceName)...")
@@ -5003,6 +5043,20 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
 
         var targetDisplayID: CGDirectDisplayID? = nil
+
+        let hdrSupported: Bool
+        #if arch(arm64)
+        if #available(macOS 15.0, *) { hdrSupported = true } else { hdrSupported = false }
+        #else
+        hdrSupported = false
+        #endif
+        let effectiveHDR = hdrEnabled && hdrSupported
+        if hdrEnabled && !effectiveHDR { LogManager.shared.log("Sender: HDR unavailable on this Mac; using SDR fallback") }
+        let effectiveLegacyCapture = useLegacyCapture && !hdrEnabled && !wideColorGamut
+        if useLegacyCapture && !effectiveLegacyCapture {
+            let reason = hdrEnabled ? "HDR" : "Wide Color SDR"
+            LogManager.shared.log("Sender: Compatibility Mode disabled for \(reason); LegacyDisplayCapture is 8-bit BT.709")
+        }
 
         // Create virtual display if enabled
         if useVirtualDisplay {
@@ -5043,7 +5097,8 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
 
             // High-refresh receivers: create the virtual display at 120Hz when the user
             // picked 120fps, so capture actually has 120 unique frames to deliver.
-            if let displayID = displayManager.createDisplay(resolution: resolution, refreshRate: selectedFPS >= 120 ? 120 : 60) {
+            let requestedRefresh = selectedFPS >= 120 ? 120 : 60
+            if let displayID = displayManager.createDisplay(resolution: resolution, refreshRate: requestedRefresh, wideColorGamut: wideColorGamut || effectiveHDR, hdrEnabled: effectiveHDR) {
                 targetDisplayID = displayID
                 pipelines[connectionId]?.virtualDisplayManager = displayManager
 
@@ -5169,9 +5224,10 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             LogManager.shared.log("Sender: Infrastructure mode — \(fps) FPS / \(bitrate / 1_000_000) Mbps / KF every 1s for \(serviceName)")
         }
 
+        let isWiFiADBPath = pipelines[connectionId]?.isWiFiADB ?? false
         // User override from the Frame Rate setting (0 = Auto keeps the per-path value).
         if selectedFPS > 0 && selectedFPS != fps {
-            fps = selectedFPS
+            fps = (isP2P || isWiFiADBPath) ? min(selectedFPS, 60) : selectedFPS
             LogManager.shared.log("Sender: Frame rate override — \(fps) FPS (user setting)")
         }
 
@@ -5187,16 +5243,17 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         }
         LogManager.shared.log("Sender: Pipeline \(serviceName): \(captureWidth)x\(captureHeight)\(hasReportedDims ? " (device)" : "") @ \(selectedQuality.name) [\(fps) FPS, \(resolvedCodec.displayName), P2P: \(isP2P)]")
 
-        // P2P: tight 0.1s rate limit window prevents AWDL buffer bloat.
-        // Loopback (ADB tunnel): USB has ~280Mbps headroom — a tight window made VideoToolbox
-        // silently drop frames during typing/cursor (changed frames briefly exceed the cap),
-        // starving the Android decoder (its fixed ~16-frame hold turns low fps into multi-second
-        // latency). Use a loose 1.0s window on USB so VT stops dropping. WiFi ADB is bandwidth-
-        // limited so it keeps the tight 0.25s window.
+        // P2P and wired USB use a tight 0.1s window to prevent transport buffer growth.
+        // AVE sustains the wired stream without the source drops seen on the RTVC encoder.
+        // WiFi ADB keeps a 0.25s window to absorb more radio jitter.
         // Infrastructure: loose 1.0s window lets the encoder handle burst scenes naturally.
-        let isWiFiADBPath = pipelines[connectionId]?.isWiFiADB ?? false
-        let rateLimitWindow: Double = isP2P ? 0.1 : (isLoopback ? (isWiFiADBPath ? 0.25 : 1.0) : 1.0)
-        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow, codec: resolvedCodec)
+        let rateLimitWindow: Double = (isP2P || (isLoopback && !isWiFiADBPath)) ? 0.1 : (isWiFiADBPath ? 0.25 : 1.0)
+        let effectiveHDRForPipeline = effectiveHDR
+        if effectiveHDRForPipeline { resolvedCodec = .hevc }
+        let encoderDepth: ColorDepth = resolvedCodec == .h264 ? .eightBit : (effectiveHDRForPipeline ? .tenBit : selectedBitDepth)
+        let useAVE = isLoopback && !isWiFiADBPath && resolvedCodec == .hevc && !effectiveHDRForPipeline && encoderDepth == .eightBit
+        let encoder = VideoEncoder(connectionId: connectionId, width: captureWidth, height: captureHeight, bitrate: bitrate, expectedFPS: fps, keyframeIntervalSeconds: keyframeInterval, rateLimitWindow: rateLimitWindow, codec: resolvedCodec, colorDepth: encoderDepth, wideColorGamut: wideColorGamut, hdrEnabled: effectiveHDRForPipeline, maximumFramesInFlight: (isLoopback && !isWiFiADBPath) ? 2 : nil, encoderID: useAVE ? "com.apple.videotoolbox.videoencoder.ave.hevc" : nil)
+        sendStreamFPSControl(fps, to: pipeline, useTCP: pipeline.forceTCP || connectionType != "UDP")
         encoder.delegate = self
         // Per-receiver burst ceiling. Only ever loosened by explicit opt-in, so P2P and
         // every untouched connection keep the 1.5x behaviour they shipped with.
@@ -5223,11 +5280,16 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
             targetDisplayID: targetDisplayID,
             width: captureWidth,
             height: captureHeight,
-            captureFPS: Int32(fps)
+            captureFPS: Int32(fps),
+            colorDepth: encoderDepth,
+            useNV12Capture: encoderDepth == .eightBit,
+            useDedicatedCaptureQueue: isLoopback && !isWiFiADBPath,
+            wideColorGamut: wideColorGamut,
+            hdrEnabled: effectiveHDRForPipeline
         )
-        recorder.useLegacyCapture = useLegacyCapture
+        recorder.useLegacyCapture = effectiveLegacyCapture
         // Legacy capture (CGDisplayStream) doesn't support audio — disable it.
-        recorder.captureAudio = audioEnabled && !useLegacyCapture
+        recorder.captureAudio = audioEnabled && !effectiveLegacyCapture
         recorder.audioEncoder = audioEnc
         pipelines[connectionId]?.screenRecorder = recorder
 

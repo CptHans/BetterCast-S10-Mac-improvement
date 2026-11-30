@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -52,10 +53,15 @@ import com.bettercast.receiver.ui.theme.BC
 import com.bettercast.receiver.ui.theme.BetterCastReceiverTheme
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
+import kotlin.math.abs
 
 enum class AppMode { RECEIVER, SENDER }
 
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        private const val TAG = "MainActivity"
+    }
 
     private lateinit var receiverViewModel: ReceiverViewModel
     private lateinit var senderViewModel: SenderViewModel
@@ -98,6 +104,19 @@ class MainActivity : ComponentActivity() {
             val themeMode by receiverViewModel.settings.themeMode.collectAsState()
             BetterCastReceiverTheme(themeMode = themeMode) {
                 val requestProjection by senderViewModel.requestProjection.collectAsState()
+                val receiverState by receiverViewModel.state.collectAsState()
+                val streamFps by receiverViewModel.streamFps.collectAsState()
+                val hdrActive by receiverViewModel.hdrActive.collectAsState()
+
+                LaunchedEffect(receiverState, streamFps, hdrActive) {
+                    if (receiverState == ReceiverState.CONNECTED) {
+                        selectDisplayMode(streamFps)
+                        applyColorMode(hdrActive)
+                    } else {
+                        restoreDisplayMode()
+                        applyColorMode(false)
+                    }
+                }
 
                 // Launch MediaProjection permission when requested by SenderViewModel
                 LaunchedEffect(requestProjection) {
@@ -119,6 +138,10 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         senderViewModel.onOrientationChanged()
+        if (receiverViewModel.state.value == ReceiverState.CONNECTED) {
+            selectDisplayMode(receiverViewModel.streamFps.value)
+            applyColorMode(receiverViewModel.hdrActive.value)
+        }
     }
 
     /**
@@ -137,6 +160,69 @@ class MainActivity : ComponentActivity() {
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private var displayModeId = 0
+
+    private fun selectDisplayMode(streamFps: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val display = windowManager.defaultDisplay
+        val modes = display.supportedModes.toList()
+        val native = modes.firstOrNull { it.modeId == display.mode.modeId }
+        val nativeModes = modes.filter {
+            native != null && it.physicalWidth == native.physicalWidth &&
+                it.physicalHeight == native.physicalHeight
+        }
+        val targetModes = nativeModes.filter { it.refreshRate <= 120.0f + 0.01f }
+            .ifEmpty { nativeModes }
+        val selected = targetModes.minWithOrNull(
+            compareBy<android.view.Display.Mode> { abs(it.refreshRate - streamFps.toFloat()) }
+                .thenByDescending { it.refreshRate }
+        ) ?: modes.filter { it.refreshRate <= 120.0f + 0.01f }
+            .minWithOrNull(
+                compareBy<android.view.Display.Mode> { abs(it.refreshRate - streamFps.toFloat()) }
+                    .thenByDescending { it.refreshRate }
+            ) ?: native
+
+        if (selected != null && displayModeId != selected.modeId) {
+            window.attributes = window.attributes.apply { preferredDisplayModeId = selected.modeId }
+            displayModeId = selected.modeId
+            Log.i(
+                TAG,
+                "Requested window display mode ${selected.physicalWidth}x${selected.physicalHeight} " +
+                    "@ ${selected.refreshRate}Hz for stream ${streamFps}Hz"
+            )
+        }
+    }
+
+    private fun restoreDisplayMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || displayModeId == 0) return
+        window.attributes = window.attributes.apply { preferredDisplayModeId = 0 }
+        displayModeId = 0
+        Log.i(TAG, "Restored default window display mode")
+    }
+
+    private fun applyColorMode(hdr: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val display = windowManager.defaultDisplay
+        val hdrDisplay = Build.VERSION.SDK_INT < Build.VERSION_CODES.N ||
+            display.hdrCapabilities.supportedHdrTypes.any { type ->
+                type == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10 ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        type == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) ||
+                    type == android.view.Display.HdrCapabilities.HDR_TYPE_HLG
+            }
+        val wideColor = hdr && display.isWideColorGamut && hdrDisplay
+        val requestedMode = if (wideColor) {
+            ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+        } else {
+            if (hdr) Log.w(TAG, "HDR stream received but display cannot present HDR")
+            ActivityInfo.COLOR_MODE_DEFAULT
+        }
+        if (window.colorMode != requestedMode) {
+            window.colorMode = requestedMode
+            Log.i(TAG, "Window color mode: ${if (wideColor) "wide-gamut HDR" else "default SDR"}")
         }
     }
 

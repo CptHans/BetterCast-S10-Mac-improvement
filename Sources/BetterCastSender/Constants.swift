@@ -1,5 +1,13 @@
 import Foundation
 
+enum ColorDepth: Int, CaseIterable, Identifiable {
+    case eightBit = 8
+    case tenBit = 10
+
+    var id: Int { rawValue }
+    var label: String { self == .eightBit ? "8-bit 4:2:0" : "10-bit 4:2:0" }
+}
+
 /// Returns the localized string for `key`, formatting any arguments into it.
 ///
 /// Lookup goes through `Bundle.main`; `make_app.sh` copies

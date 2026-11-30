@@ -2,6 +2,7 @@ import Foundation
 import ScreenCaptureKit
 import CoreMedia
 import QuartzCore
+import CoreVideo
 
 class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
@@ -26,13 +27,31 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var width: Int
     private var height: Int
     private var captureFPS: Int32
+    private let colorDepth: ColorDepth
+    private let useNV12Capture: Bool
+    private let useDedicatedCaptureQueue: Bool
+    private let wideColorGamut: Bool
+    private let hdrEnabled: Bool
+    private let screenSampleQueue: DispatchQueue?
+    private let audioSampleQueue: DispatchQueue?
+    var onCaptureFPSUpdate: ((Double) -> Void)?
+    private let captureMetricsLock = NSLock()
+    private var captureMetricStartTimeNs: UInt64?
+    private var captureMetricFrameCount = 0
 
-    init(videoEncoder: VideoEncoder, targetDisplayID: CGDirectDisplayID? = nil, width: Int = 1920, height: Int = 1080, captureFPS: Int32 = 120) {
+    init(videoEncoder: VideoEncoder, targetDisplayID: CGDirectDisplayID? = nil, width: Int = 1920, height: Int = 1080, captureFPS: Int32 = 120, colorDepth: ColorDepth = .eightBit, useNV12Capture: Bool = false, useDedicatedCaptureQueue: Bool = false, wideColorGamut: Bool = false, hdrEnabled: Bool = false) {
         self.videoEncoder = videoEncoder
         self.targetDisplayID = targetDisplayID
         self.width = width
         self.height = height
         self.captureFPS = captureFPS
+        self.colorDepth = hdrEnabled ? .tenBit : colorDepth
+        self.useNV12Capture = useNV12Capture && colorDepth == .eightBit
+        self.useDedicatedCaptureQueue = useDedicatedCaptureQueue
+        self.wideColorGamut = wideColorGamut
+        self.hdrEnabled = hdrEnabled
+        self.screenSampleQueue = useDedicatedCaptureQueue ? DispatchQueue(label: "com.bettercast.sender.screen-capture", qos: .userInitiated) : nil
+        self.audioSampleQueue = useDedicatedCaptureQueue ? DispatchQueue(label: "com.bettercast.sender.audio-capture", qos: .userInitiated) : nil
         super.init()
     }
     
@@ -85,20 +104,40 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             
             let filter = SCContentFilter(display: display, excludingWindows: [])
             
-            let config = SCStreamConfiguration()
+            let config: SCStreamConfiguration
+            let effectiveHDR: Bool
+            if hdrEnabled, #available(macOS 15.0, *) {
+                config = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
+                effectiveHDR = true
+            } else {
+                config = SCStreamConfiguration()
+                effectiveHDR = false
+            }
             config.width = width
             config.height = height
             config.minimumFrameInterval = CMTime(value: 1, timescale: captureFPS)
             // Low queue depth = less capture-side buffering = lower input-to-display latency.
             // 4 instead of 3 because the frame pump retains the newest buffer from this pool;
             // SCK still has 3 free buffers in flight, so effective latency is unchanged.
-            config.queueDepth = captureFPS > 60 ? 8 : 4
+            config.queueDepth = useDedicatedCaptureQueue ? 2 : (captureFPS > 60 ? 8 : 4)
             config.capturesAudio = captureAudio
+            if effectiveHDR {
+                config.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                config.colorSpaceName = CGColorSpace.itur_2020_PQ
+                config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+            } else {
+                config.pixelFormat = colorDepth == .eightBit ? (useNV12Capture ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA) : kCVPixelFormatType_ARGB2101010LEPacked
+                if wideColorGamut {
+                    config.colorSpaceName = CGColorSpace.itur_2020
+                    if useNV12Capture { config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020 }
+                }
+            }
+            LogManager.shared.log("ScreenRecorder: Capture format \(effectiveHDR ? "HDR x420" : (colorDepth == .eightBit ? (useNV12Capture ? "NV12" : "BGRA") : "10-bit ARGB")), mode \(effectiveHDR ? "BT.2020 PQ" : (wideColorGamut ? "Wide BT.2020 SDR" : "BT.709/default"))")
 
             let stream = SCStream(filter: filter, configuration: config, delegate: self)
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: screenSampleQueue ?? .global(qos: .userInitiated))
             if captureAudio {
-                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioSampleQueue ?? .global(qos: .userInitiated))
                 LogManager.shared.log("ScreenRecorder: Audio capture enabled")
             }
             
@@ -176,12 +215,14 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         capture.onFrame = { [weak self] pixelBuffer, pts in
             guard let self = self, !self.stopRequested else { return }
             // Feed directly into the encoder.
-            self.videoEncoder?.encodePixelBuffer(pixelBuffer, pts: pts, duration: .invalid)
+            let accepted = self.videoEncoder?.encodePixelBuffer(pixelBuffer, pts: pts, duration: .invalid) ?? false
             // Update the pump buffer so static-content repeats are fresh.
             self.updatePumpFrame(from: pixelBuffer)
-            let nowReal = CACurrentMediaTime()
-            self.encodeTimeLock.lock(); self.lastEncodeHostTime = nowReal; self.encodeTimeLock.unlock()
-            self.lastFrameHostTime = nowReal
+            if accepted {
+                let nowReal = CACurrentMediaTime()
+                self.encodeTimeLock.lock(); self.lastEncodeHostTime = nowReal; self.encodeTimeLock.unlock()
+                self.lastFrameHostTime = nowReal
+            }
         }
         self.legacyCapture = capture
         capture.start()
@@ -277,9 +318,9 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(8))
         timer.setEventHandler { [weak self] in
             guard let self = self, !self.stopRequested else { return }
-            // Maintain a ~60fps floor of encodes. Gate on time since the last encode of ANY
-            // kind — not since the last SCK frame — so we fill the gap whether the screen went
-            // static OR the encoder dropped a real frame. This keeps the Android decoder's
+            // Maintain a ~60fps floor of encodes. Gate on time since the last accepted encode
+            // of ANY kind — not since the last SCK frame — so we fill the gap when the screen
+            // goes static without turning rejected source frames into pump pacing events. This keeps the Android decoder's
             // ~15-frame pipeline flushed so the newest content (a keystroke) isn't stuck for
             // seconds when capture goes quiet. scrcpy's repeat-previous-frame, output-paced.
             let now = CACurrentMediaTime()
@@ -291,8 +332,9 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             let pb = self.pumpFrameBuffer
             self.pumpBufferLock.unlock()
             guard let pb = pb else { return }
-            self.encodeTimeLock.lock(); self.lastEncodeHostTime = now; self.encodeTimeLock.unlock()
-            self.videoEncoder?.encodeRepeatFrame(pixelBuffer: pb)
+            if self.videoEncoder?.encodeRepeatFrame(pixelBuffer: pb) == true {
+                self.encodeTimeLock.lock(); self.lastEncodeHostTime = now; self.encodeTimeLock.unlock()
+            }
         }
         timer.resume()
         pumpTimer = timer
@@ -311,17 +353,32 @@ class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         switch type {
         case .screen:
             frameCount += 1
+            let now = DispatchTime.now().uptimeNanoseconds
+            captureMetricsLock.lock()
+            let measuredFPS: Double?
+            if let start = captureMetricStartTimeNs {
+                captureMetricFrameCount += 1
+                let elapsed = now - start
+                if elapsed >= 1_000_000_000 {
+                    measuredFPS = Double(captureMetricFrameCount) * 1_000_000_000 / Double(elapsed)
+                    captureMetricStartTimeNs = now; captureMetricFrameCount = 0
+                } else { measuredFPS = nil }
+            } else { captureMetricStartTimeNs = now; captureMetricFrameCount = 1; measuredFPS = nil }
+            captureMetricsLock.unlock()
+            if let measuredFPS { onCaptureFPSUpdate?(measuredFPS) }
             if frameCount % 300 == 0 {
                 LogManager.shared.log("ScreenRecorder: Captured frame \(frameCount)")
             }
-            videoEncoder?.encode(sampleBuffer: sampleBuffer)
+            let accepted = videoEncoder?.encode(sampleBuffer: sampleBuffer) ?? false
             let nowReal = CACurrentMediaTime()
             // Copy the frame into our own buffer now, while it's still valid on this thread.
             if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 updatePumpFrame(from: pb)
             }
-            encodeTimeLock.lock(); lastEncodeHostTime = nowReal; encodeTimeLock.unlock()
-            lastFrameHostTime = nowReal
+            if accepted {
+                encodeTimeLock.lock(); lastEncodeHostTime = nowReal; encodeTimeLock.unlock()
+                lastFrameHostTime = nowReal
+            }
 
         case .audio:
             audioFrameCount += 1

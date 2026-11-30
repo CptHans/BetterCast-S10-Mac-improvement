@@ -33,6 +33,8 @@ Each connected receiver gets its own virtual display with independent resolution
 - **Cross-platform input** — Mouse and keyboard pass-through from any receiver back to the Mac
 - **Audio streaming** — Optional per-device AAC-LC audio forwarding (128 kbps stereo)
 - **Adaptive quality** — Per-link tuning: AWDL P2P runs 60 FPS at full bitrate; WiFi infrastructure runs 30 FPS at the user-selected bitrate (default 20 Mbps) with shorter keyframe intervals for faster recovery on lossy links; ADB tunnels match P2P quality
+- **High-refresh USB streaming** — Wired Android receivers can negotiate 60 or 120 Hz, with an AVE HEVC path tuned for low latency and sustained frame rate
+- **Main10 and HDR** — Compatible Apple-silicon Macs can stream HEVC Main10, Wide Color SDR, or BT.2020 PQ HDR to supported Android displays
 - **Zero-config for Apple devices** — iOS/Mac receivers are discovered automatically via AWDL (no WiFi network needed)
 - **mDNS discovery** — Windows/Linux/Android receivers are discovered automatically when on the same network
 
@@ -78,15 +80,20 @@ Frames are sent as length-prefixed TCP messages with a 1-byte type tag:
 
 ```
 [4-byte big-endian length] [1-byte type] [payload]
-  type 0x01 = H.264 video (AVCC NALUs, no Annex B start codes)
+  type 0x01 = H.264 or HEVC video (length-prefixed NALUs, no Annex B start codes)
   type 0x02 = AAC-LC audio (raw frames, no ADTS header)
+  type 0x03 = negotiated stream FPS (big-endian UInt16)
 ```
 
 Legacy receivers (pre-1.3 iOS / Mac Swift) use a different framing without the type byte; the desktop receiver auto-detects the format on the first frame of each connection.
 
 ## Release Notes
 
-See [docs/release-notes/](docs/release-notes/) for per-version notes (v5–v8).
+See [docs/release-notes/](docs/release-notes/) for per-version notes, including [v19](docs/release-notes/v19.md).
+
+## Roadmap
+
+- Validate AVE HEVC Main10 and HDR at 60/120 FPS, including BT.2020/PQ metadata, Android HDR activation, sustained throughput, and latency versus the current RTVC Main10 path.
 
 ## Localization
 
