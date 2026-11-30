@@ -40,7 +40,7 @@
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>BetterCast needs to capture your screen to stream it to the receiver.</string>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>
+	<false/>
 	<key>SUFeedURL</key>
 	<string>https://github.com/StephenLovino/BetterCast/releases/download/mac-updates/appcast.xml</string>
 	<key>SUPublicEDKey</key>

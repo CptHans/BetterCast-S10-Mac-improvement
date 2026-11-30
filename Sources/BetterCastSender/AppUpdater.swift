@@ -19,7 +19,10 @@ final class AppUpdater: ObservableObject {
     var updater: SPUUpdater { controller.updater }
 
     private init() {
-        controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil,
+        // CM fork: the updater is never started. Upstream's feed would replace this
+        // build (HDR, 120 Hz wired tuning, S Pen fixes) with the stock release, so the
+        // menu item and Settings rows stay disabled and nothing is checked or downloaded.
+        controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil,
                                                   userDriverDelegate: nil)
         controller.updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheckForUpdates)
     }
