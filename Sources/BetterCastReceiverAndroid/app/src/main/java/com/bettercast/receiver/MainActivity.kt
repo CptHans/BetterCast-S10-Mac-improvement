@@ -3,6 +3,7 @@ package com.bettercast.receiver
 import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -57,6 +58,7 @@ import com.bettercast.receiver.sender.SenderScreen
 import com.bettercast.receiver.sender.SenderState
 import com.bettercast.receiver.sender.SenderViewModel
 import androidx.compose.runtime.saveable.rememberSaveable
+import com.bettercast.receiver.transport.AccessoryTunnel
 import com.bettercast.receiver.ui.DonatePromptDialog
 import com.bettercast.receiver.ui.ReceiverShell
 import com.bettercast.receiver.ui.theme.BC
@@ -117,6 +119,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Wired path: watch for the CM USB accessory and, when this launch came from
+        // an attach intent, use that accessory. With no accessory attached this only
+        // registers two receivers and finds nothing.
+        AccessoryTunnel.start(this)
+        AccessoryTunnel.onAccessoryIntent(intent)
 
         // Keep screen on
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -223,7 +231,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // singleTask: a fresh attach while the app is open arrives here.
+        AccessoryTunnel.onAccessoryIntent(intent)
+    }
+
     override fun onDestroy() {
+        AccessoryTunnel.stop()
         val app = application as BetterCastApp
         app.activityDestroyed()
         // Closed for good with no stream running: stop listening rather than leave a

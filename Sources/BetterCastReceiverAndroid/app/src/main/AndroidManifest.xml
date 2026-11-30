@@ -24,6 +24,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- CM USB accessory (AOA) tunnel: optional, the app is fully usable over the
+         network without a cable. The attach intent-filter below only makes the
+         system offer BetterCast when the Mac switches the device into accessory mode. -->
+    <uses-feature
+        android:name="android.hardware.usb.accessory"
+        android:required="false" />
+
     <application
         android:name=".BetterCastApp"
         android:allowBackup="true"
@@ -56,6 +63,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Wired path: the Mac re-enumerates the device as an AOA accessory and
+                 the system offers/launches the receiver for the CMST/BetterCast filter. -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
+                android:resource="@xml/accessory_filter" />
         </activity>
 
         <service
