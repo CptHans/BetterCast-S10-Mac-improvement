@@ -93,9 +93,12 @@ import com.bettercast.receiver.ui.components.IconTile
 import com.bettercast.receiver.ui.components.StepCard
 import com.bettercast.receiver.ui.theme.BC
 import com.bettercast.receiver.ui.theme.BCType
+import com.bettercast.receiver.video.FrameDump
+import com.bettercast.receiver.video.FrontBufferVideoView
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
 import kotlinx.coroutines.delay
+import java.io.File
 import kotlin.math.abs
 
 @Composable
@@ -511,47 +514,86 @@ private fun ConnectedView(
 
         AndroidView(
             factory = { context ->
-                SurfaceView(context).apply {
-                    // Tracks the FPS last pushed to the surface, so update() only
-                    // re-applies when the negotiated rate actually changes.
-                    tag = streamFps
-                    // Touches map to the surface, and the surface is now exactly the
-                    // video rect, so the normalised coordinates are correct in both
-                    // fit and fill without any extra letterbox arithmetic.
-                    val touchHandler = TouchHandler(this) { event ->
-                        viewModel.sendInputEvent(event)
-                    }
-                    touchHandler.onThreeFingerTap = {
-                        controlsHidden = false
-                        revealTick++
-                    }
-                    touchHandler.onCursorMoved = { x, y -> cursorPos = x to y }
-                    touchHandler.cursorMode = cursorMode
-                    touchHandlerRef.value = touchHandler
-
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            configureRefreshRate(this@apply, latestStreamFps.value)
-                            viewModel.videoDecoder.setSurface(holder.surface)
+                // Opt-in only: FrameDump.dir is set by the debug-only provider, so this
+                // is always off in release builds even if the file somehow exists.
+                val frontBuffer = frontBufferRequested()
+                Log.i("BCFront", "front-buffer path ${if (frontBuffer) "ON" else "OFF"}")
+                if (frontBuffer) {
+                    FrontBufferVideoView(context).apply {
+                        // Tracks the FPS last pushed to the surface, so update() only
+                        // re-applies when the negotiated rate actually changes.
+                        tag = streamFps
+                        val touchHandler = TouchHandler(surfaceView) { event ->
+                            viewModel.sendInputEvent(event)
                         }
+                        touchHandler.onThreeFingerTap = {
+                            controlsHidden = false
+                            revealTick++
+                        }
+                        touchHandler.onCursorMoved = { x, y -> cursorPos = x to y }
+                        touchHandler.cursorMode = cursorMode
+                        touchHandlerRef.value = touchHandler
 
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                            configureRefreshRate(this@apply, latestStreamFps.value)
+                        // The view is already shaped to the stream, exactly like the
+                        // SurfaceView path, so the video rect is the whole surface.
+                        onSurfaceSizeChanged = { view, width, height ->
+                            configureRefreshRate(view, latestStreamFps.value)
                             touchHandler.updateVideoRect(0f, 0f, width.toFloat(), height.toFloat())
                         }
-
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            viewModel.videoDecoder.setSurface(null)
+                        onDecoderSurfaceChanged = { surface ->
+                            viewModel.videoDecoder.setSurface(surface)
                         }
-                    })
+                        start()
+                    }
+                } else {
+                    SurfaceView(context).apply {
+                        // Tracks the FPS last pushed to the surface, so update() only
+                        // re-applies when the negotiated rate actually changes.
+                        tag = streamFps
+                        // Touches map to the surface, and the surface is now exactly the
+                        // video rect, so the normalised coordinates are correct in both
+                        // fit and fill without any extra letterbox arithmetic.
+                        val touchHandler = TouchHandler(this) { event ->
+                            viewModel.sendInputEvent(event)
+                        }
+                        touchHandler.onThreeFingerTap = {
+                            controlsHidden = false
+                            revealTick++
+                        }
+                        touchHandler.onCursorMoved = { x, y -> cursorPos = x to y }
+                        touchHandler.cursorMode = cursorMode
+                        touchHandlerRef.value = touchHandler
+
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                configureRefreshRate(this@apply, latestStreamFps.value)
+                                viewModel.videoDecoder.setSurface(holder.surface)
+                            }
+
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                configureRefreshRate(this@apply, latestStreamFps.value)
+                                touchHandler.updateVideoRect(0f, 0f, width.toFloat(), height.toFloat())
+                            }
+
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                viewModel.videoDecoder.setSurface(null)
+                            }
+                        })
+                    }
                 }
             },
             update = { view ->
                 touchHandlerRef.value?.cursorMode = cursorMode
                 if (view.tag != streamFps) {
                     view.tag = streamFps
-                    configureRefreshRate(view, streamFps)
+                    when (view) {
+                        is FrontBufferVideoView -> configureRefreshRate(view.surfaceView, streamFps)
+                        is SurfaceView -> configureRefreshRate(view, streamFps)
+                    }
                 }
+            },
+            onRelease = { view ->
+                (view as? FrontBufferVideoView)?.release()
             },
             modifier = videoModifier
                 // Where the video actually sits on screen. PiP animates the window out of
@@ -682,6 +724,20 @@ private fun ConnectedView(
             }
         }
     }
+}
+
+/**
+ * Reads the opt-in switch for front-buffered video.
+ *
+ * The marker lives in the app's filesDir, which is only handed to [FrameDump] by the
+ * debug-only content provider (and the bench activity). In a release build [FrameDump.dir]
+ * is null, so this is always false there. API 29 is the floor for
+ * [androidx.graphics.lowlatency.GLFrontBufferedRenderer].
+ */
+private fun frontBufferRequested(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+    val dir = FrameDump.dir ?: return false
+    return File(dir, "bc_frontbuffer").exists()
 }
 
 /**
