@@ -1218,13 +1218,30 @@ final class AOATunnel {
     }
 
     /// Runs on `outQueue` only. Blocks while two transfers are in flight.
+    ///
+    /// No zero-length packets: Android reads the accessory in 16 384-byte requests, and
+    /// a ZLP after a full 16 384-byte frame arrived as a separate zero-byte read, which
+    /// Android's FileInputStream reports as end-of-stream. The Tab then dropped and
+    /// reopened the link, losing data ("resynced after 16384 bytes"). Instead:
+    /// - a frame of exactly the device read size completes that read on its own;
+    /// - any other frame that is a multiple of the max packet size gets a PING appended
+    ///   in the same transfer, so it ends with a short packet and completes promptly.
     private func writeFrame(_ frame: Data) {
         guard let pipe = currentOutboundPipe(), isRunning else { return }
         guard acquireOutSlot() else { return }
 
+        var transfer = frame
+        let maxPacket = currentMaxPacket()
+        if !frame.isEmpty, frame.count % maxPacket == 0, frame.count != Self.deviceReadSize {
+            var stamp = DispatchTime.now().uptimeNanoseconds.bigEndian
+            var pad = Data(capacity: 8)
+            withUnsafeBytes(of: &stamp) { pad.append(contentsOf: $0) }
+            transfer.append(Self.encode(.ping, payload: pad))
+        }
+
         do {
             try pipe.enqueueIORequest(
-                with: NSMutableData(data: frame),
+                with: NSMutableData(data: transfer),
                 completionTimeout: 0
             ) { [weak self] status, _ in
                 self?.releaseOutSlot()
@@ -1238,30 +1255,12 @@ final class AOATunnel {
         } catch {
             releaseOutSlot()
             LogManager.shared.log("AOA: OUT enqueue failed — \(error)")
-            return
-        }
-
-        // A transfer whose length is an exact multiple of the endpoint's max
-        // packet size is only seen by the device once a short/zero packet
-        // arrives, so follow it with a ZLP.
-        if !frame.isEmpty, frame.count % currentMaxPacket() == 0 {
-            guard acquireOutSlot() else { return }
-            do {
-                try pipe.enqueueIORequest(with: nil, completionTimeout: 0) { [weak self] status, _ in
-                    self?.releaseOutSlot()
-                    if status != kIOReturnSuccess, status != Int32(kIOReturnAborted) {
-                        LogManager.shared.log(String(
-                            format: "AOA: OUT ZLP failed (0x%08X)",
-                            UInt32(bitPattern: status)
-                        ))
-                    }
-                }
-            } catch {
-                releaseOutSlot()
-                LogManager.shared.log("AOA: OUT ZLP enqueue failed — \(error)")
-            }
         }
     }
+
+    /// The Android accessory driver's read request size; a transfer this long completes
+    /// a device read without any terminating short packet.
+    private static let deviceReadSize = 16_384
 
     private func acquireOutSlot() -> Bool {
         outCondition.lock()
