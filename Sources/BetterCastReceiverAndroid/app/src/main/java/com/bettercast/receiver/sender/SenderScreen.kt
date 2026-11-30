@@ -55,7 +55,7 @@ fun SenderScreen(viewModel: SenderViewModel) {
     LaunchedEffect(state) {
         (context as? Activity)?.requestedOrientation = when (state) {
             SenderState.CONNECTED -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else -> com.bettercast.receiver.ui.idleOrientation(context)
         }
     }
 

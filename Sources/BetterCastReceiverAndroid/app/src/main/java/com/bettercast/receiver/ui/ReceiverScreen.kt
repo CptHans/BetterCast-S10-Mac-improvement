@@ -107,7 +107,7 @@ fun ReceiverScreen(
 ) {
     val state by viewModel.state.collectAsState()
 
-    // Portrait while waiting — the setup text, hotspot details and QR all read
+    // Waiting (portrait on phones, device-following on tablets, see idleOrientation) — the setup text, hotspot details and QR all read
     // better upright, and the QR gets far more room. Once a stream is live the
     // Rotation setting decides: landscape (default), portrait, or follow the device.
     val context = LocalContext.current
@@ -119,7 +119,7 @@ fun ReceiverScreen(
                 StreamOrientation.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 StreamOrientation.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
             }
-            else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else -> idleOrientation(context)
         }
     }
 

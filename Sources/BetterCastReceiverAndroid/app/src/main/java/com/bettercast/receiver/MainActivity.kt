@@ -503,9 +503,9 @@ fun AppContent(
                         // Set orientation and start the new mode
                         when (newMode) {
                             AppMode.RECEIVER -> {
-                                // Portrait while waiting; ReceiverScreen flips to
-                                // landscape once a stream actually connects.
-                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                // Waiting screen: portrait on phones, follows the device on
+                                // tablets; ReceiverScreen applies the stream setting once connected.
+                                activity.requestedOrientation = com.bettercast.receiver.ui.idleOrientation(activity)
                                 receiverViewModel.retry()
                             }
                             AppMode.SENDER -> {
@@ -513,7 +513,7 @@ fun AppContent(
                                 // let the sensor swing it to landscape the moment the
                                 // phone tilted, which is not what picking "Send" asks for.
                                 // SenderScreen re-opens rotation once capture starts.
-                                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                activity.requestedOrientation = com.bettercast.receiver.ui.idleOrientation(activity)
                             }
                         }
                     }
