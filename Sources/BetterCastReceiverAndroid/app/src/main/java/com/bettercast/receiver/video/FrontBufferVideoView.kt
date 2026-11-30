@@ -170,7 +170,7 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
             param: Unit
         ) {
             val availableNs = frameAvailableNs.getAndSet(0L)
-            drawLatest(bufferInfo, width, height, transform)
+            drawLatest(bufferInfo, width, height, transform, clear = false)
             if (availableNs != 0L) recordLatency(availableNs)
         }
 
@@ -184,7 +184,7 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
         ) {
             // Keep the committed layer showing the most recent frame, so returning from
             // PiP or a visibility change does not reveal a stale picture.
-            drawLatest(bufferInfo, width, height, transform)
+            drawLatest(bufferInfo, width, height, transform, clear = true)
         }
     }
 
@@ -360,7 +360,8 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
         bufferInfo: BufferInfo,
         width: Int,
         height: Int,
-        transform: FloatArray
+        transform: FloatArray,
+        clear: Boolean
     ) {
         val texture = surfaceTexture
         GLES20.glViewport(0, 0, bufferInfo.width, bufferInfo.height)
@@ -368,8 +369,12 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
         GLES20.glDisable(GLES20.GL_BLEND)
         GLES20.glDisable(GLES20.GL_CULL_FACE)
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        // Never clear the front buffer: the panel may be scanning it out right now, and a
+        // clear-then-draw shows as black bands. The quad covers the whole surface anyway.
+        if (clear) {
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        }
 
         if (texture == null || textureId == 0) return
 
