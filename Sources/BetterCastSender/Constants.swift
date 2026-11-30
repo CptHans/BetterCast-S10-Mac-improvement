@@ -63,6 +63,15 @@ enum BCConstants {
     /// plugged in at once.
     static let usbForwardPort: UInt16 = 51824
 
+    /// Loopback port the Android USB accessory (AOA v2) tunnel listens on.
+    ///
+    /// Same idea as `adbForwardPort`, but the bytes travel over a raw bulk pipe
+    /// instead of adb's daemon: the sender dials 127.0.0.1 on this port and
+    /// `AOATunnel` bridges it to the phone's AccessoryTunnel, which forwards to
+    /// its local 51820 listener. Kept distinct so the adb path can still be used
+    /// as a fallback without fighting over the port.
+    static let aoaForwardPort: UInt16 = 51825
+
     // MARK: - Audio
     /// AAC-LC frame size in samples. Required by the AAC encoder/decoder.
     static let aacFrameSize: UInt32 = 1024

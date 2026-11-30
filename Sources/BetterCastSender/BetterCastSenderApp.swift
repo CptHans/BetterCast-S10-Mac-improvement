@@ -5122,6 +5122,60 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
                 return
             }
 
+            // CM: the USB accessory (AOA v2) tunnel can replace adb forward. Opt-in
+            // until verified on hardware; any failure falls through to the adb
+            // path below unchanged.
+            if UserDefaults.standard.bool(forKey: "cm.transport.aoa") {
+                LogManager.shared.log("AOA: cm.transport.aoa enabled — trying the USB accessory tunnel")
+                let aoaSemaphore = DispatchSemaphore(value: 0)
+                var aoaReady = false
+                AOATunnel.shared.start(androidSerial: serial) { ok in
+                    aoaReady = ok
+                    aoaSemaphore.signal()
+                }
+                // AOATunnel has an 8 s deadline of its own; this is a safety net.
+                _ = aoaSemaphore.wait(timeout: .now() + 10)
+
+                if aoaReady {
+                    // adb rides along on the 0x2D01 interface. Re-enumeration can
+                    // take a moment, and the accessory may report its own serial,
+                    // so wait up to 3 s and use whichever one adb lists.
+                    var adbSerial = serial
+                    var adbVisible = false
+                    let adbDeadline = Date().addingTimeInterval(3)
+                    while Date() < adbDeadline {
+                        let devices = self.runAdb(["devices"]).output
+                        if devices.contains("\(serial)\tdevice") {
+                            adbVisible = true
+                            break
+                        }
+                        if devices.contains("\(AOATunnel.accessorySerial)\tdevice") {
+                            adbSerial = AOATunnel.accessorySerial
+                            adbVisible = true
+                            break
+                        }
+                        Thread.sleep(forTimeInterval: 0.1)
+                    }
+                    if !adbVisible {
+                        LogManager.shared.log("AOA: adb has not seen the accessory within 3 s — receiver launch check may fail")
+                    }
+                    self.ensureReceiverAppRunning(serial: adbVisible ? adbSerial : serial)
+
+                    DispatchQueue.main.async {
+                        self.adbStatus = tr("Connecting...")
+                        self.connectADBTunnel(displayName: "Android (USB)", port: BCConstants.aoaForwardPort)
+
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            self.adbStatus = tr("USB AOA active")
+                            LogManager.shared.log("AOA: Tunnel established — connecting stream")
+                        }
+                    }
+                    return
+                }
+
+                LogManager.shared.log("AOA: falling back to adb forward (accessory tunnel not ready)")
+            }
+
             // -s serial pins the forward to this device (handles multiple-device case)
             let forwardResult = self.runAdb(["-s", serial, "forward", "tcp:\(BCConstants.adbForwardPort)", "tcp:\(BCConstants.tcpPort)"])
             guard forwardResult.success else {
@@ -5148,8 +5202,11 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
     }
 
     /// Connect to ADB-forwarded port with a proper device name that shows in the device list
-    private func connectADBTunnel(displayName: String) {
-        guard let port = NWEndpoint.Port(rawValue: BCConstants.adbForwardPort) else { return }
+    ///
+    /// `port` defaults to the adb forward port; the AOA tunnel passes its own
+    /// loopback port so the pipeline below is identical for both USB paths.
+    private func connectADBTunnel(displayName: String, port forwardPort: UInt16 = BCConstants.adbForwardPort) {
+        guard let port = NWEndpoint.Port(rawValue: forwardPort) else { return }
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host("localhost"),
             port: port
@@ -5167,7 +5224,7 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
         parameters.serviceClass = .interactiveVideo
 
-        LogManager.shared.log("Sender: ADB connect '\(displayName)' via localhost:\(BCConstants.adbForwardPort)")
+        LogManager.shared.log("Sender: ADB connect '\(displayName)' via localhost:\(forwardPort)")
         connectWithParameters(service: service, parameters: parameters, forceTCP: true)
     }
 

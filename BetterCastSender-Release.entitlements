@@ -6,5 +6,10 @@
          Required because the app is signed with the hardened runtime. -->
     <key>com.apple.security.device.camera</key>
     <true/>
+    <!-- Open the Android accessory's bulk interface through IOUSBHost. The app is
+         signed with the hardened runtime, which blocks USB device access without
+         this entitlement. -->
+    <key>com.apple.security.device.usb</key>
+    <true/>
 </dict>
 </plist>
