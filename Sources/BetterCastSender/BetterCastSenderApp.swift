@@ -4440,14 +4440,25 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         // actually running the receiver, and only when no cabled device is.
         let tls = lines.filter { $0.contains("._adb-tls-connect.") }.compactMap(serial)
         if let cabled = receiverHost(among: usb) {
-            LogManager.shared.log("ADB USB: using \(cabled) on the cable, which runs the receiver")
+            logUSBChoice("ADB USB: using \(cabled) on the cable, which runs the receiver")
             return cabled
         }
         if let wireless = receiverHost(among: tls) {
-            LogManager.shared.log("ADB USB: no cabled device runs the receiver; using \(wireless) over wireless debugging")
+            logUSBChoice("ADB USB: no cabled device runs the receiver; using \(wireless) over wireless debugging")
             return wireless
         }
         return usb.first
+    }
+
+    /// The presence poll re-picks the device every 4 s; only log when the pick changes.
+    private var lastUSBChoiceLog: String?
+    private func logUSBChoice(_ line: String) {
+        // Called from the poll and connect queues; keep the state on main.
+        DispatchQueue.main.async {
+            guard line != self.lastUSBChoiceLog else { return }
+            self.lastUSBChoiceLog = line
+            LogManager.shared.log(line)
+        }
     }
 
     /// The first device in `serials` that is running a BetterCast receiver.
