@@ -239,7 +239,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        AccessoryTunnel.stop()
+        // The USB tunnel is process-wide and inert without an accessory, so it is not
+        // stopped here: on a rotation the old activity is destroyed AFTER the new one
+        // started, and stopping then killed the tunnel the new activity had just reused.
         val app = application as BetterCastApp
         app.activityDestroyed()
         // Closed for good with no stream running: stop listening rather than leave a
