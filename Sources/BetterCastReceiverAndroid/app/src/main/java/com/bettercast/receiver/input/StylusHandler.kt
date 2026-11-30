@@ -1,6 +1,9 @@
 package com.bettercast.receiver.input
 
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -26,6 +29,9 @@ enum class PointerTool { STYLUS, ERASER, FINGER, PALM, OTHER }
  */
 internal const val ANDROID_TOOL_TYPE_PALM = 5
 
+/** How long a hover exit waits for the tip-down that usually follows it. */
+private const val PENDING_EXIT_FLUSH_DELAY_MS = 50L
+
 /**
  * Contract §3 stylus state machine. It never touches Android and never emits an event
  * for a sample outside the video rect except for the final up / hover-exit.
@@ -37,9 +43,22 @@ class StylusStateMachine(
     private val normalizeInRect: (Float, Float) -> Pair<Double, Double>?,
     private val clampToRect: (Float, Float) -> Pair<Double, Double>
 ) {
+    private data class PendingExit(val event: InputEvent, val eventTimeMs: Long)
+
     private var inHover = false
     private var inContact = false
     private var lastOutOfRangeMs = -1L
+    private var lastEventTimeMs = -1L
+
+    /**
+     * A hover exit that has been computed but not emitted yet. Systems send a spurious
+     * hover exit right before every tip-down, so the exit is held briefly and dropped if
+     * contact follows.
+     */
+    private var pendingExit: PendingExit? = null
+
+    val hasPendingExit: Boolean
+        get() = pendingExit != null
 
     private var strokeStartedWithRightButton = false
     private var activeClickCount = 1
@@ -58,8 +77,20 @@ class StylusStateMachine(
      * it leaves range so a palm settling just afterwards is still ignored.
      */
     fun isPalmSuppressed(nowMs: Long): Boolean =
-        inHover || inContact ||
+        inHover || inContact || pendingExit != null ||
             (lastOutOfRangeMs >= 0 && nowMs - lastOutOfRangeMs < palmRejectionGraceMs)
+
+    /**
+     * Emits a held hover exit, if any, and starts the palm grace window at [nowMs]
+     * (or at the exit's own event time when no clock is supplied).
+     */
+    fun flushPendingExit(nowMs: Long? = null): List<InputEvent> {
+        val pending = pendingExit ?: return emptyList()
+        pendingExit = null
+        if (inContact || inHover) return emptyList()
+        lastOutOfRangeMs = nowMs ?: pending.eventTimeMs
+        return listOf(pending.event)
+    }
 
     fun processStylus(
         action: StylusAction,
@@ -69,10 +100,13 @@ class StylusStateMachine(
     ): List<InputEvent> {
         val eraserFlag = if (tool == PointerTool.ERASER) true else null
         val events = mutableListOf<InputEvent>()
+        samples.lastOrNull()?.let { lastEventTimeMs = it.eventTimeMs }
 
         when (action) {
             StylusAction.HOVER_ENTER, StylusAction.HOVER_MOVE -> {
                 inHover = true
+                // The pen is still in range, so any held exit was spurious.
+                pendingExit = null
                 for (s in samples) {
                     val (nx, ny) = normalizeInRect(s.x, s.y) ?: continue
                     remember(nx, ny)
@@ -91,33 +125,39 @@ class StylusStateMachine(
 
             StylusAction.HOVER_EXIT -> {
                 inHover = false
-                val s = samples.lastOrNull()
-                if (!inContact) {
-                    // Without a sample (or a previous point) there is no event time or
-                    // position to report; the handler always supplies the current sample.
-                    if (s == null) return emptyList()
-                    lastOutOfRangeMs = s.eventTimeMs
+                if (inContact) {
+                    // The stroke's own up/exit handling covers this; nothing to hold.
+                    pendingExit = null
+                    return emptyList()
                 }
 
+                val s = samples.lastOrNull()
                 val point = when {
                     s != null -> normalizeInRect(s.x, s.y) ?: clampToRect(s.x, s.y)
                     hasLastNormalized -> Pair(lastNormalizedX, lastNormalizedY)
                     else -> return emptyList()
                 }
-                events += InputEvent.stylus(
-                    type = InputEvent.TYPE_MOUSE_MOVE,
-                    x = point.first,
-                    y = point.second,
-                    pressure = 0.0,
-                    inRange = false,
-                    eraser = eraserFlag
+                // Hold the exit until the handler's short timer fires: an immediate
+                // tip-down after a hover exit means the exit was spurious.
+                pendingExit = PendingExit(
+                    event = InputEvent.stylus(
+                        type = InputEvent.TYPE_MOUSE_MOVE,
+                        x = point.first,
+                        y = point.second,
+                        pressure = 0.0,
+                        inRange = false,
+                        eraser = eraserFlag
+                    ),
+                    eventTimeMs = s?.eventTimeMs ?: lastEventTimeMs
                 )
+                return emptyList()
             }
 
             StylusAction.DOWN -> {
                 val s = samples.lastOrNull() ?: return emptyList()
                 // A down outside the video rect must not start a stroke.
                 val (nx, ny) = normalizeInRect(s.x, s.y) ?: return emptyList()
+                pendingExit = null
                 remember(nx, ny)
 
                 inContact = true
@@ -244,37 +284,46 @@ class StylusHandler(
         clampToRect = clampToRect
     )
 
+    private val handler = Handler(Looper.getMainLooper())
+
+    /**
+     * A spurious hover exit arrives right before tip-down on some devices. The exit is
+     * held for [PENDING_EXIT_FLUSH_DELAY_MS] so a prompt down can cancel it.
+     */
+    private val pendingExitFlush = Runnable { flushPendingExit() }
+
     fun isPalmSuppressed(nowMs: Long): Boolean = stateMachine.isPalmSuppressed(nowMs)
 
     fun handleTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-        ) {
-            view.requestUnbufferedDispatch(event)
-        }
+        val stylusIndex = findStylusPointerIndex(event) ?: return false
 
         val action = when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> StylusAction.DOWN
+            MotionEvent.ACTION_POINTER_DOWN ->
+                if (event.actionIndex == stylusIndex) StylusAction.DOWN else return true
             MotionEvent.ACTION_MOVE -> StylusAction.MOVE
             MotionEvent.ACTION_UP -> StylusAction.UP
+            MotionEvent.ACTION_POINTER_UP ->
+                if (event.actionIndex == stylusIndex) StylusAction.UP else return true
             MotionEvent.ACTION_CANCEL -> StylusAction.CANCEL
             else -> return true
         }
 
+        if (action == StylusAction.DOWN && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            view.requestUnbufferedDispatch(event)
+        }
+
         dispatch(
             action = action,
-            tool = pointerTool(event.getToolType(0)),
+            tool = pointerTool(event.getToolType(stylusIndex)),
             buttonStatePrimary = (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0,
-            samples = samples(event)
+            samples = samples(event, stylusIndex)
         )
         return true
     }
 
     fun handleGenericMotionEvent(event: MotionEvent): Boolean {
-        val toolType = event.getToolType(0)
-        if (toolType != MotionEvent.TOOL_TYPE_STYLUS && toolType != MotionEvent.TOOL_TYPE_ERASER) {
-            return false
-        }
+        val stylusIndex = findStylusPointerIndex(event) ?: return false
         val action = when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER -> StylusAction.HOVER_ENTER
             MotionEvent.ACTION_HOVER_MOVE -> StylusAction.HOVER_MOVE
@@ -284,9 +333,9 @@ class StylusHandler(
 
         dispatch(
             action = action,
-            tool = pointerTool(toolType),
+            tool = pointerTool(event.getToolType(stylusIndex)),
             buttonStatePrimary = false,
-            samples = samples(event)
+            samples = samples(event, stylusIndex)
         )
         return true
     }
@@ -297,30 +346,71 @@ class StylusHandler(
         buttonStatePrimary: Boolean,
         samples: List<StylusSample>
     ) {
+        // A tip-down, re-enter/re-hover, or a newer exit supersedes a held exit.
+        val supersedesPendingExit = when (action) {
+            StylusAction.DOWN,
+            StylusAction.HOVER_ENTER,
+            StylusAction.HOVER_MOVE,
+            StylusAction.HOVER_EXIT -> true
+            else -> false
+        }
+        if (supersedesPendingExit) {
+            handler.removeCallbacks(pendingExitFlush)
+        }
+
         for (event in stateMachine.processStylus(action, tool, buttonStatePrimary, samples)) {
+            onInputEvent(event)
+        }
+
+        when {
+            !stateMachine.hasPendingExit -> handler.removeCallbacks(pendingExitFlush)
+            action == StylusAction.HOVER_EXIT ->
+                handler.postDelayed(pendingExitFlush, PENDING_EXIT_FLUSH_DELAY_MS)
+            // Only a down outside the video rect can leave the exit held; emit it now
+            // instead of leaving palm suppression latched forever.
+            else -> flushPendingExit()
+        }
+    }
+
+    private fun flushPendingExit() {
+        for (event in stateMachine.flushPendingExit(SystemClock.uptimeMillis())) {
             onInputEvent(event)
         }
     }
 
+    private fun findStylusPointerIndex(event: MotionEvent): Int? {
+        for (index in 0 until event.pointerCount) {
+            val toolType = event.getToolType(index)
+            if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+                return index
+            }
+        }
+        return null
+    }
+
     /** Historical samples first, then the current one, matching contract §3. */
-    private fun samples(event: MotionEvent): List<StylusSample> {
+    private fun samples(event: MotionEvent, pointerIndex: Int): List<StylusSample> {
         val result = ArrayList<StylusSample>(event.historySize + 1)
         for (i in 0 until event.historySize) {
             result += StylusSample(
-                x = event.getHistoricalX(i),
-                y = event.getHistoricalY(i),
-                pressure = event.getHistoricalPressure(i),
-                tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i).toDouble(),
-                orientationRad = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, i).toDouble(),
+                x = event.getHistoricalX(pointerIndex, i),
+                y = event.getHistoricalY(pointerIndex, i),
+                pressure = event.getHistoricalPressure(pointerIndex, i),
+                tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, i).toDouble(),
+                orientationRad = event.getHistoricalAxisValue(
+                    MotionEvent.AXIS_ORIENTATION,
+                    pointerIndex,
+                    i
+                ).toDouble(),
                 eventTimeMs = event.getHistoricalEventTime(i)
             )
         }
         result += StylusSample(
-            x = event.x,
-            y = event.y,
-            pressure = event.pressure,
-            tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT).toDouble(),
-            orientationRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION).toDouble(),
+            x = event.getX(pointerIndex),
+            y = event.getY(pointerIndex),
+            pressure = event.getPressure(pointerIndex),
+            tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex).toDouble(),
+            orientationRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex).toDouble(),
             eventTimeMs = event.eventTime
         )
         return result

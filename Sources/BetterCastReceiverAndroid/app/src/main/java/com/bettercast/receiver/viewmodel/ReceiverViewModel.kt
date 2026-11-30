@@ -127,6 +127,14 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     private var wasConnected = false
     private var reconnectWatchdog: Job? = null
 
+    /**
+     * Guards the pair of streamFps and videoDecoder.setExpectedFps. The FPS packet
+     * arrives on the IO thread while disconnects reset it from the main thread; without
+     * one lock the two can interleave and leave the flow and the decoder on different
+     * rates.
+     */
+    private val streamFpsLock = Any()
+
     init {
         // Observe TCP connection state changes
         viewModelScope.launch {
@@ -319,19 +327,23 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun applyStreamFps(fps: Int) {
-        if (fps !in setOf(30, 60, 120)) {
-            Log.w(TAG, "Ignoring unsupported negotiated stream FPS: ${fps}Hz")
-            return
+        synchronized(streamFpsLock) {
+            if (fps !in setOf(30, 60, 120)) {
+                Log.w(TAG, "Ignoring unsupported negotiated stream FPS: ${fps}Hz")
+                return
+            }
+            if (_streamFps.value == fps) return
+            _streamFps.value = fps
+            videoDecoder.setExpectedFps(fps)
+            Log.i(TAG, "Negotiated stream FPS: ${fps}Hz")
         }
-        if (_streamFps.value == fps) return
-        _streamFps.value = fps
-        videoDecoder.setExpectedFps(fps)
-        Log.i(TAG, "Negotiated stream FPS: ${fps}Hz")
     }
 
     private fun resetStreamFps() {
-        if (_streamFps.value != 120) _streamFps.value = 120
-        videoDecoder.setExpectedFps(120)
+        synchronized(streamFpsLock) {
+            if (_streamFps.value != 120) _streamFps.value = 120
+            videoDecoder.setExpectedFps(120)
+        }
     }
 
     /**

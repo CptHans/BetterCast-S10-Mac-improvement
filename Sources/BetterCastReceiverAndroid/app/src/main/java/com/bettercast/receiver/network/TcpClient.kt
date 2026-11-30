@@ -34,6 +34,7 @@ class TcpClient {
          */
         private const val DUPLICATE_ACCEPT_WINDOW_MS = 1_500L
         private const val HEARTBEAT_INTERVAL_MS = 500L
+        private const val INPUT_QUEUE_CAPACITY = 1024
         const val DEFAULT_PORT = 51820
     }
 
@@ -51,7 +52,10 @@ class TcpClient {
     private var outputStream: DataOutputStream? = null
     private var inputStream: DataInputStream? = null
 
-    private val sendQueue = Channel<ByteArray>(Channel.BUFFERED)
+    private val sendQueue = Channel<ByteArray>(INPUT_QUEUE_CAPACITY)
+
+    /** Codec of the current stream, learned from the first parameter set seen. */
+    @Volatile private var streamIsHevc: Boolean? = null
 
     /** When the current client was accepted, for spotting address-race duplicates. */
     private var lastAcceptAtMs: Long = 0
@@ -157,8 +161,11 @@ class TcpClient {
     }
 
     /**
-     * Check if a frame contains an H.264 IDR/SPS or an HEVC IRAP/VPS/SPS.
+     * Check if a frame contains a keyframe for the stream's codec.
      * Frame format: [8 bytes PTS][4-byte NALU length][NALU data]...
+     *
+     * A parameter set in the frame identifies the codec first; until one has been
+     * seen, keyframe status is unknown and reported as false.
      */
     private fun isKeyframe(frameData: ByteArray): Boolean {
         if (frameData.size < 13) return false // 8 PTS + 4 length + 1 NALU min
@@ -173,14 +180,53 @@ class TcpClient {
             val header = frameData[offset].toInt() and 0xFF
             val avcType = header and 0x1F
             val hevcType = (header and 0x7E) ushr 1
-            if (avcType == 5 || avcType == 7 || hevcType in 16..23 || header == 0x40 ||
-                hevcType == 33
-            ) {
-                return true
+
+            detectStreamCodec(header)
+
+            val keyframe = when (streamIsHevc) {
+                true -> hevcType in 16..23 || hevcType == 32 || hevcType == 33
+                false -> avcType == 5 || avcType == 7
+                null -> false
             }
+            if (keyframe) return true
             offset += naluLen
         }
         return false
+    }
+
+    /**
+     * Learn the stream codec from an unambiguous parameter set. 0x40 is an HEVC VPS;
+     * an H.264 SPS (type 7) is only trusted when the HEVC reading is not a
+     * parameter-set type, so ordinary H.264 slices cannot flip the codec.
+     */
+    private fun detectStreamCodec(header: Int) {
+        val avcType = header and 0x1F
+        val hevcType = (header and 0x7E) ushr 1
+        if (header == 0x40) {
+            streamIsHevc = true
+        } else if (avcType == 7 && hevcType !in 32..34) {
+            streamIsHevc = false
+        }
+    }
+
+    /**
+     * Scan a frame for a parameter set while the codec is still unknown. Frames that
+     * are not logged still need this so a P-slice is never mistaken for a keyframe.
+     */
+    private fun sniffStreamCodec(frameData: ByteArray) {
+        if (frameData.size < 13) return // 8 PTS + 4 length + 1 NALU min
+        var offset = 8 // skip PTS
+        while (offset + 4 < frameData.size) {
+            val naluLen = ((frameData[offset].toInt() and 0xFF) shl 24) or
+                    ((frameData[offset + 1].toInt() and 0xFF) shl 16) or
+                    ((frameData[offset + 2].toInt() and 0xFF) shl 8) or
+                    (frameData[offset + 3].toInt() and 0xFF)
+            offset += 4
+            if (naluLen <= 0 || offset + naluLen > frameData.size) break
+            detectStreamCodec(frameData[offset].toInt() and 0xFF)
+            if (streamIsHevc != null) return
+            offset += naluLen
+        }
     }
 
     var onAudioReceived: ((ByteArray) -> Unit)? = null
@@ -217,6 +263,8 @@ class TcpClient {
                             if (frameCount <= 5 || frameCount % 300 == 0L) {
                                 val keyframe = isKeyframe(videoData)
                                 Log.i(TAG, "Deliver frame #$frameCount: ${videoData.size} bytes${if (keyframe) " [KEYFRAME]" else ""}")
+                            } else if (streamIsHevc == null) {
+                                sniffStreamCodec(videoData)
                             }
                             onFrameReceived?.invoke(videoData)
                             continue
@@ -252,6 +300,8 @@ class TcpClient {
                     if (frameCount <= 5 || frameCount % 300 == 0L) {
                         val keyframe = isKeyframe(buffer)
                         Log.i(TAG, "Deliver frame #$frameCount: ${buffer.size} bytes${if (keyframe) " [KEYFRAME]" else ""}")
+                    } else if (streamIsHevc == null) {
+                        sniffStreamCodec(buffer)
                     }
                     onFrameReceived?.invoke(buffer)
                 }
@@ -303,9 +353,17 @@ class TcpClient {
         packet.put(jsonBytes)
         val packetBytes = packet.array()
 
-        scope.launch {
+        // Enqueue on the caller thread so ordering (and contiguous repeats of critical
+        // events) is preserved across callers; never block the UI thread.
+        synchronized(sendQueue) {
             repeat(repeatCount) {
-                sendQueue.trySend(packetBytes)
+                val result = sendQueue.trySend(packetBytes)
+                if (!result.isSuccess) {
+                    if (event.type != InputEvent.TYPE_MOUSE_MOVE) {
+                        Log.w(TAG, "Input queue full, dropping ${event.type} event")
+                    }
+                    return
+                }
             }
         }
     }
@@ -328,6 +386,7 @@ class TcpClient {
         readJob = null
         writeJob = null
 
+        streamIsHevc = null
         _connectedSenderName.value = null
 
         try { inputStream?.close() } catch (_: Exception) {}

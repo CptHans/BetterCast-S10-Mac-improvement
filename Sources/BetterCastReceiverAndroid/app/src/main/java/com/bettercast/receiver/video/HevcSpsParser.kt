@@ -178,8 +178,8 @@ object HevcSpsParser {
             var count = 0
             repeat(referenceCount + 1) {
                 val used = reader.u(1) == 1
-                if (!used) reader.ue()
-                if (used) count++
+                val useDelta = if (!used) reader.u(1) == 1 else false
+                if (used || useDelta) count++
             }
             return count
         }
@@ -198,7 +198,7 @@ object HevcSpsParser {
                 if (reader.u(1) == 0) {
                     reader.ue()
                 } else {
-                    if (sizeId == 2) reader.se()
+                    if (sizeId > 1) reader.se()
                     val coefficientCount = minOf(64, 1 shl (4 + (sizeId shl 1)))
                     repeat(coefficientCount) { reader.se() }
                 }

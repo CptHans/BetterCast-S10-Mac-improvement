@@ -122,13 +122,17 @@ class StylusHandlerTest {
             samples = listOf(sample(16f, 17f, 0.1f, 1_060L, tiltRad = 0.3, orientationRad = 0.5))
         )
 
-        // 5. Hover exit.
-        events += machine.processStylus(
-            StylusAction.HOVER_EXIT,
-            PointerTool.STYLUS,
-            buttonStatePrimary = false,
-            samples = listOf(sample(16f, 17f, 0f, 1_200L))
+        // 5. Hover exit is held until its flush timer fires.
+        assertTrue(
+            machine.processStylus(
+                StylusAction.HOVER_EXIT,
+                PointerTool.STYLUS,
+                buttonStatePrimary = false,
+                samples = listOf(sample(16f, 17f, 0f, 1_200L))
+            ).isEmpty()
         )
+        assertTrue(machine.hasPendingExit)
+        events += machine.flushPendingExit(1_200L)
 
         assertEquals(8, events.size)
 
@@ -329,10 +333,11 @@ class StylusHandlerTest {
             StylusAction.HOVER_ENTER, PointerTool.STYLUS, false,
             listOf(sample(10f, 10f, 0f, 1_000L))
         )
-        val exit = hoverExitMachine.processStylus(
+        hoverExitMachine.processStylus(
             StylusAction.HOVER_EXIT, PointerTool.STYLUS, false,
             listOf(sample(150f, 50f, 0f, 1_100L))
-        ).single()
+        )
+        val exit = hoverExitMachine.flushPendingExit(1_100L).single()
         assertEvent(exit, InputEvent.TYPE_MOUSE_MOVE, 1.0, 0.5, 0.0, inRange = false)
     }
 
@@ -350,6 +355,9 @@ class StylusHandlerTest {
             StylusAction.HOVER_EXIT, PointerTool.STYLUS, false,
             listOf(sample(10f, 10f, 0f, 1_500L))
         )
+        // A held exit still counts as suppression until it is flushed.
+        assertTrue(hovering.isPalmSuppressed(5_000L))
+        hovering.flushPendingExit(1_500L)
         assertTrue(hovering.isPalmSuppressed(1_500L + 299L))
         assertFalse(hovering.isPalmSuppressed(1_500L + 300L))
 
@@ -388,7 +396,159 @@ class StylusHandlerTest {
             StylusAction.HOVER_EXIT, PointerTool.STYLUS, false,
             listOf(sample(10f, 10f, 0f, 3_300L))
         )
+        backToHover.flushPendingExit(3_300L)
         assertTrue(backToHover.isPalmSuppressed(3_300L + 299L))
         assertFalse(backToHover.isPalmSuppressed(3_300L + 300L))
+    }
+
+    @Test
+    fun spuriousHoverExitBeforeDownEmitsNoOutOfRange() {
+        val machine = machine()
+        val events = mutableListOf<InputEvent>()
+
+        events += machine.processStylus(
+            StylusAction.HOVER_MOVE, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0f, 1_000L))
+        )
+        assertTrue(
+            machine.processStylus(
+                StylusAction.HOVER_EXIT, PointerTool.STYLUS, false,
+                listOf(sample(10f, 10f, 0f, 1_010L))
+            ).isEmpty()
+        )
+        assertTrue(machine.hasPendingExit)
+
+        // The pen touches down straight after the exit, so the exit was spurious.
+        events += machine.processStylus(
+            StylusAction.DOWN, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0.5f, 1_020L))
+        )
+        assertFalse(machine.hasPendingExit)
+        events += machine.processStylus(
+            StylusAction.MOVE, PointerTool.STYLUS, false,
+            listOf(sample(12f, 12f, 0.4f, 1_030L))
+        )
+        events += machine.processStylus(
+            StylusAction.UP, PointerTool.STYLUS, false,
+            listOf(sample(12f, 12f, 0f, 1_040L))
+        )
+        // The delayed flush finds nothing left to emit.
+        assertTrue(machine.flushPendingExit(1_050L).isEmpty())
+
+        assertEquals(4, events.size)
+        assertEvent(events[0], InputEvent.TYPE_MOUSE_MOVE, 0.10, 0.10, 0.0, inRange = true)
+        assertEvent(events[1], InputEvent.TYPE_LEFT_MOUSE_DOWN, 0.10, 0.10, 0.5, inRange = true)
+        assertEvent(events[2], InputEvent.TYPE_MOUSE_MOVE, 0.12, 0.12, 0.4, inRange = true)
+        assertEvent(events[3], InputEvent.TYPE_LEFT_MOUSE_UP, 0.12, 0.12, 0.0, inRange = true)
+        assertTrue(events.none { it.inRange == false })
+    }
+
+    @Test
+    fun unflushedHoverExitEmitsOneOutOfRangeAndStartsGraceAtFlush() {
+        val machine = machine()
+        machine.processStylus(
+            StylusAction.HOVER_ENTER, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0f, 1_000L))
+        )
+        assertTrue(
+            machine.processStylus(
+                StylusAction.HOVER_EXIT, PointerTool.STYLUS, false,
+                listOf(sample(20f, 20f, 0f, 1_010L))
+            ).isEmpty()
+        )
+
+        val flushTimeMs = 1_060L
+        val flushed = machine.flushPendingExit(flushTimeMs)
+        assertEquals(1, flushed.size)
+        assertEvent(flushed[0], InputEvent.TYPE_MOUSE_MOVE, 0.20, 0.20, 0.0, inRange = false)
+        assertFalse(machine.hasPendingExit)
+
+        // Grace starts when the exit is emitted, not when it was observed.
+        assertTrue(machine.isPalmSuppressed(flushTimeMs + 299L))
+        assertFalse(machine.isPalmSuppressed(flushTimeMs + 300L))
+        // A second flush has nothing to report.
+        assertTrue(machine.flushPendingExit(2_000L).isEmpty())
+    }
+
+    @Test
+    fun hoverEnterOrMoveCancelsHeldExit() {
+        val reenter = machine()
+        reenter.processStylus(
+            StylusAction.HOVER_ENTER, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0f, 1_000L))
+        )
+        reenter.processStylus(
+            StylusAction.HOVER_EXIT, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0f, 1_010L))
+        )
+        val reenterEvents = reenter.processStylus(
+            StylusAction.HOVER_ENTER, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0f, 1_020L))
+        )
+        assertFalse(reenter.hasPendingExit)
+        assertTrue(reenter.flushPendingExit(1_030L).isEmpty())
+        assertEquals(1, reenterEvents.size)
+        assertTrue(reenterEvents.none { it.inRange == false })
+
+        val rehover = machine()
+        rehover.processStylus(
+            StylusAction.HOVER_ENTER, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0f, 2_000L))
+        )
+        rehover.processStylus(
+            StylusAction.HOVER_EXIT, PointerTool.STYLUS, false,
+            listOf(sample(10f, 10f, 0f, 2_010L))
+        )
+        val rehoverEvents = rehover.processStylus(
+            StylusAction.HOVER_MOVE, PointerTool.STYLUS, false,
+            listOf(sample(11f, 11f, 0f, 2_020L))
+        )
+        assertFalse(rehover.hasPendingExit)
+        assertTrue(rehover.flushPendingExit(2_030L).isEmpty())
+        assertEquals(1, rehoverEvents.size)
+        assertTrue(rehoverEvents.none { it.inRange == false })
+    }
+
+    @Test
+    fun multiPointerStrokeUsesOnlyStylusPointerSamples() {
+        val machine = machine()
+        val events = mutableListOf<InputEvent>()
+
+        // The finger is already down; the stylus joins as ACTION_POINTER_DOWN -> DOWN.
+        events += machine.processStylus(
+            StylusAction.DOWN, PointerTool.STYLUS, false,
+            listOf(sample(40f, 40f, 0.5f, 1_000L))
+        )
+        // Only the stylus pointer's samples reach the machine while the finger moves.
+        events += machine.processStylus(
+            StylusAction.MOVE, PointerTool.STYLUS, false,
+            listOf(
+                sample(42f, 41f, 0.4f, 1_010L),
+                sample(45f, 43f, 0.3f, 1_020L)
+            )
+        )
+        events += machine.processStylus(
+            StylusAction.MOVE, PointerTool.STYLUS, false,
+            listOf(sample(48f, 46f, 0.2f, 1_030L))
+        )
+        // The stylus lifts first: ACTION_POINTER_UP -> UP, the finger keeps going.
+        events += machine.processStylus(
+            StylusAction.UP, PointerTool.STYLUS, false,
+            listOf(sample(48f, 46f, 0f, 1_040L))
+        )
+
+        assertEquals(5, events.size)
+        assertEvent(events[0], InputEvent.TYPE_LEFT_MOUSE_DOWN, 0.40, 0.40, 0.5, inRange = true)
+        assertEvent(events[1], InputEvent.TYPE_MOUSE_MOVE, 0.42, 0.41, 0.4, inRange = true)
+        assertEvent(events[2], InputEvent.TYPE_MOUSE_MOVE, 0.45, 0.43, 0.3, inRange = true)
+        assertEvent(events[3], InputEvent.TYPE_MOUSE_MOVE, 0.48, 0.46, 0.2, inRange = true)
+        assertEvent(events[4], InputEvent.TYPE_LEFT_MOUSE_UP, 0.48, 0.46, 0.0, inRange = true)
+        // The finger's later moves must not extend the stroke.
+        assertTrue(
+            machine.processStylus(
+                StylusAction.MOVE, PointerTool.FINGER, false,
+                listOf(sample(60f, 60f, 0.5f, 1_050L))
+            ).isEmpty()
+        )
     }
 }

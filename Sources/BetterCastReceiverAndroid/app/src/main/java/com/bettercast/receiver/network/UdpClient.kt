@@ -20,6 +20,7 @@ class UdpClient(private val port: Int) {
         private const val STALE_FRAME_TIMEOUT_MS = 500L
         private const val CLEANUP_INTERVAL = 100
         private const val HEARTBEAT_INTERVAL_MS = 5_000L
+        private const val INPUT_QUEUE_CAPACITY = 1024
         const val DEFAULT_PORT = 51820
     }
 
@@ -44,7 +45,7 @@ class UdpClient(private val port: Int) {
     @Volatile var isSenderConnected: Boolean = false
         private set
 
-    private val sendQueue = Channel<ByteArray>(Channel.BUFFERED)
+    private val sendQueue = Channel<ByteArray>(INPUT_QUEUE_CAPACITY)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -209,9 +210,17 @@ class UdpClient(private val port: Int) {
         packet.put(jsonBytes)
         val packetBytes = packet.array()
 
-        scope.launch {
+        // Enqueue on the caller thread so ordering (and contiguous repeats of critical
+        // events) is preserved across callers; never block the UI thread.
+        synchronized(sendQueue) {
             repeat(repeatCount) {
-                sendQueue.trySend(packetBytes)
+                val result = sendQueue.trySend(packetBytes)
+                if (!result.isSuccess) {
+                    if (event.type != InputEvent.TYPE_MOUSE_MOVE) {
+                        Log.w(TAG, "Input queue full, dropping ${event.type} event")
+                    }
+                    return
+                }
             }
         }
     }

@@ -3,6 +3,7 @@ package com.bettercast.receiver.input
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -87,6 +88,12 @@ class TouchHandler(
     private var isLongPressDragging = false
     private var lastDragX = 0f
     private var lastDragY = 0f
+
+    /**
+     * True while the gesture detectors have an unfinished gesture. Stays set across
+     * `ACTION_UP` because `onSingleTapConfirmed` is posted after the finger lifts.
+     */
+    private var fingerDetectorsActive = false
 
     private val gestureDetector = GestureDetector(view.context, object : GestureDetector.SimpleOnGestureListener() {
 
@@ -203,11 +210,16 @@ class TouchHandler(
     }
 
     private fun handleTouch(event: MotionEvent): Boolean {
-        val toolType = event.getToolType(0)
         // The pen is always absolute, never a trackpad drag, and it must not collide
-        // with an in-flight finger gesture.
-        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
-            cancelActiveFingerGestures(event.x, event.y)
+        // with an in-flight finger gesture. Route by tool type per pointer: a stylus
+        // that arrives while a finger is already down may not be pointer 0.
+        val stylusIndex = findStylusPointerIndex(event)
+        if (stylusIndex != null) {
+            cancelActiveFingerGestures(
+                event.getX(stylusIndex),
+                event.getY(stylusIndex),
+                event.eventTime
+            )
             return stylusHandler.handleTouchEvent(event)
         }
 
@@ -219,7 +231,7 @@ class TouchHandler(
                 pointerTool == MotionEvent.TOOL_TYPE_FINGER || pointerTool == ANDROID_TOOL_TYPE_PALM
             }
         ) {
-            cancelActiveFingerGestures(event.x, event.y)
+            cancelActiveFingerGestures(event.x, event.y, event.eventTime)
             return true
         }
 
@@ -227,13 +239,18 @@ class TouchHandler(
         // the controls never also fires a click or a scroll at the Mac. Any drag in
         // progress is released first, otherwise the button stays stuck down there.
         if (event.pointerCount >= 3) {
-            cancelActiveFingerGestures(event.x, event.y)
+            cancelActiveFingerGestures(event.x, event.y, event.eventTime)
             if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
                 onThreeFingerTap?.invoke()
             }
             return true
         }
 
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            fingerDetectorsActive = false
+        } else {
+            fingerDetectorsActive = true
+        }
         scaleDetector.onTouchEvent(event)
         gestureDetector.onTouchEvent(event)
 
@@ -320,29 +337,66 @@ class TouchHandler(
     }
 
     private fun handleGenericMotion(event: MotionEvent): Boolean {
-        val toolType = event.getToolType(0)
-        val isStylusHover =
-            (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) &&
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_HOVER_ENTER,
-                    MotionEvent.ACTION_HOVER_MOVE,
-                    MotionEvent.ACTION_HOVER_EXIT -> true
-                    else -> false
-                }
+        val stylusIndex = findStylusPointerIndex(event) ?: return false
+        val isStylusHover = when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> true
+            else -> false
+        }
         if (!isStylusHover) return false
 
-        cancelActiveFingerGestures(event.x, event.y)
+        cancelActiveFingerGestures(
+            event.getX(stylusIndex),
+            event.getY(stylusIndex),
+            event.eventTime
+        )
         return stylusHandler.handleGenericMotionEvent(event)
     }
 
+    /** First stylus or eraser pointer in the event, or null when every pointer is a finger/palm. */
+    private fun findStylusPointerIndex(event: MotionEvent): Int? {
+        for (index in 0 until event.pointerCount) {
+            val toolType = event.getToolType(index)
+            if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+                return index
+            }
+        }
+        return null
+    }
+
     /** Releases a long-press drag and stops two-finger scrolling before pen input resumes. */
-    private fun cancelActiveFingerGestures(x: Float, y: Float) {
+    private fun cancelActiveFingerGestures(
+        x: Float,
+        y: Float,
+        eventTime: Long = SystemClock.uptimeMillis()
+    ) {
         if (isLongPressDragging) {
             val (nx, ny) = actionPoint(x, y)
             if (nx >= 0) onInputEvent(InputEvent.leftMouseUp(nx, ny))
             isLongPressDragging = false
         }
         isTwoFingerDragging = false
+
+        // Tell both detectors the gesture is dead, otherwise a pending long-press or
+        // single-tap confirmation timer can still fire after pen input takes over.
+        if (fingerDetectorsActive) {
+            val cancelEvent = MotionEvent.obtain(
+                eventTime,
+                eventTime,
+                MotionEvent.ACTION_CANCEL,
+                x,
+                y,
+                0
+            )
+            try {
+                scaleDetector.onTouchEvent(cancelEvent)
+                gestureDetector.onTouchEvent(cancelEvent)
+            } finally {
+                cancelEvent.recycle()
+            }
+            fingerDetectorsActive = false
+        }
     }
 
     /**

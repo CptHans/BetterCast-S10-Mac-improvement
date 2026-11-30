@@ -15,6 +15,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency H.264 decoder using ordered queue buffer (scrcpy-style).
@@ -59,19 +60,15 @@ class VideoDecoder {
      */
     private var streamIsHevc: Boolean? = null
 
-    private var framesFed: Long = 0
-    private var framesRendered: Long = 0
-    private var framesDropped: Long = 0
-    private var framesDwellCount: Long = 0
-    private var dwellTotalUs: Long = 0
-    private var dwellMaxUs: Long = 0
-    private var lastStatsTime: Long = 0
+    private val framesFed = AtomicLong(0)
+    private val framesRendered = AtomicLong(0)
+    private val framesDropped = AtomicLong(0)
 
     // Decoder dwell measurement: time from queueInputBuffer to dequeueOutputBuffer per PTS.
     // This is the number that tells us whether low-latency mode is actually working.
     private val feedTimesNs = java.util.TreeMap<Long, Long>()
     private val feedTimesLock = Any()
-    private var lastLoggedOutputFormat: String? = null
+    @Volatile private var lastLoggedOutputFormat: String? = null
 
     var onKeyframeNeeded: (() -> Unit)? = null
 
@@ -178,95 +175,113 @@ class VideoDecoder {
         val nalus = parseNalus(data)
         if (nalus.isEmpty()) return
 
-        // Sniff the codec from any parameter set in this frame — every time, not once.
-        // This decision used to be cached for the life of the process, so a receiver that
-        // had already shown an H.264 session kept parsing a later H.265 one with H.264
-        // rules: NAL types misread, nothing recognised as a parameter set, garbage fed to
-        // an AVC decoder. It presents as a black screen with "fed=1093 rendered=0" — the
-        // decoder accepting input and emitting nothing.
-        var detected: Boolean? = null
-        for (n in nalus) {
-            if (n.isEmpty()) continue
-            val header = n[0].toInt() and 0xFF
-            val hevcType = (header shr 1) and 0x3F
-            val avcType = header and 0x1F
-            // Key on bytes that exist in only one codec. 0x40 is an HEVC VPS and means
-            // nothing in H.264. Do NOT treat HEVC types 33/34 as proof by themselves:
-            // an ordinary H.264 P-slice with header 0x41 reads as HEVC type 32 under
-            // the HEVC rule, and detecting on it would flap the codec mid-stream.
-            if (header == 0x40) { detected = true; break }
-            if (avcType == 7 && hevcType !in 32..34) { detected = false; break }
-        }
-        if (detected != null && detected != streamIsHevc) {
-            if (streamIsHevc == null) {
-                Log.i(TAG, "Stream codec detected: ${if (detected) "H.265" else "H.264"}")
-            } else {
-                Log.i(TAG, "Stream codec changed to ${if (detected) "H.265" else "H.264"} — reconfiguring")
-                stop()
-                cachedVps = null
-                cachedSps = null
-                cachedPps = null
-                hevcSpsInfo = null
-                _hdrActive.value = false
+        // Parameter-set/codec-detection state and the queue publish are shared between
+        // the network thread and configure/stop paths, so guard them with the same lock.
+        // frameQueue.put is unbounded and never blocks, so holding `this` across it is
+        // safe; onKeyframeNeeded is deliberately never invoked from inside this block.
+        synchronized(this) {
+            // Sniff the codec from any parameter set in this frame — every time, not once.
+            // This decision used to be cached for the life of the process, so a receiver that
+            // had already shown an H.264 session kept parsing a later H.265 one with H.264
+            // rules: NAL types misread, nothing recognised as a parameter set, garbage fed to
+            // an AVC decoder. It presents as a black screen with "fed=1093 rendered=0" — the
+            // decoder accepting input and emitting nothing.
+            var detected: Boolean? = null
+            for (n in nalus) {
+                if (n.isEmpty()) continue
+                val header = n[0].toInt() and 0xFF
+                val hevcType = (header shr 1) and 0x3F
+                val avcType = header and 0x1F
+                // Key on bytes that exist in only one codec. 0x40 is an HEVC VPS and means
+                // nothing in H.264. Do NOT treat HEVC types 33/34 as proof by themselves:
+                // an ordinary H.264 P-slice with header 0x41 reads as HEVC type 32 under
+                // the HEVC rule, and detecting on it would flap the codec mid-stream.
+                if (header == 0x40) { detected = true; break }
+                if (avcType == 7 && hevcType !in 32..34) { detected = false; break }
             }
-            streamIsHevc = detected
-        }
+            if (detected != null && detected != streamIsHevc) {
+                if (streamIsHevc == null) {
+                    Log.i(TAG, "Stream codec detected: ${if (detected) "H.265" else "H.264"}")
+                } else {
+                    Log.i(TAG, "Stream codec changed to ${if (detected) "H.265" else "H.264"} — reconfiguring")
+                    stop()
+                    cachedVps = null
+                    cachedSps = null
+                    cachedPps = null
+                    hevcSpsInfo = null
+                    _hdrActive.value = false
+                }
+                streamIsHevc = detected
+            }
 
-        // Nothing decodable until a parameter set has identified the codec.
-        val hevc = streamIsHevc ?: return
+            // Nothing decodable until a parameter set has identified the codec.
+            val hevc = streamIsHevc ?: return
 
-        var sps: ByteArray? = null
-        var pps: ByteArray? = null
-        var vps: ByteArray? = null
-        val frameNalus = mutableListOf<ByteArray>()
+            var sps: ByteArray? = null
+            var pps: ByteArray? = null
+            var vps: ByteArray? = null
+            val frameNalus = mutableListOf<ByteArray>()
 
-        for (nalu in nalus) {
-            if (nalu.isEmpty()) continue
-            if (hevc) {
-                when (val t = (nalu[0].toInt() shr 1) and 0x3F) {
-                    32 -> { vps = nalu; cachedVps = nalu }
-                    33 -> {
-                        sps = nalu
-                        cachedSps = nalu
-                        hevcSpsInfo = HevcSpsParser.parse(nalu)
-                        _hdrActive.value = hevcSpsInfo?.isHdr == true
+            for (nalu in nalus) {
+                if (nalu.isEmpty()) continue
+                if (hevc) {
+                    when (val t = (nalu[0].toInt() shr 1) and 0x3F) {
+                        32 -> { vps = nalu; cachedVps = nalu }
+                        33 -> {
+                            sps = nalu
+                            // The output format is the decoder's own, authoritative verdict
+                            // on HDR. Once it has been seen, a repeated identical SPS must
+                            // not overwrite what inspectOutputFormat decided.
+                            val spsChanged = !cachedSps.contentEquals(nalu)
+                            if (spsChanged || lastLoggedOutputFormat == null) {
+                                cachedSps = nalu
+                                hevcSpsInfo = HevcSpsParser.parse(nalu)
+                                _hdrActive.value = hevcSpsInfo?.isHdr == true
+                            }
+                        }
+                        34 -> { pps = nalu; cachedPps = nalu }
+                        else -> if (t <= 31) frameNalus.add(nalu)   // VCL NAL units
                     }
-                    34 -> { pps = nalu; cachedPps = nalu }
-                    else -> if (t <= 31) frameNalus.add(nalu)   // VCL NAL units
+                } else {
+                    when (nalu[0].toInt() and 0x1F) {
+                        7 -> {
+                            sps = nalu
+                            if (!cachedSps.contentEquals(nalu) || lastLoggedOutputFormat == null) {
+                                cachedSps = nalu
+                                _hdrActive.value = false
+                            }
+                        }
+                        8 -> { pps = nalu; cachedPps = nalu }
+                        5 -> frameNalus.add(nalu)
+                        in 1..3 -> frameNalus.add(nalu)
+                    }
                 }
-            } else {
-                when (nalu[0].toInt() and 0x1F) {
-                    7 -> { sps = nalu; cachedSps = nalu; _hdrActive.value = false }
-                    8 -> { pps = nalu; cachedPps = nalu }
-                    5 -> frameNalus.add(nalu)
-                    in 1..3 -> frameNalus.add(nalu)
+            }
+
+            val haveParams = cachedSps != null && cachedPps != null && (!hevc || cachedVps != null)
+            if (!isConfigured && haveParams && surface != null) {
+                configureCachedCodec()
+            }
+
+            if (isStarted && frameNalus.isNotEmpty()) {
+                val isKeyframe = if (hevc) {
+                    frameNalus.any { ((it[0].toInt() and 0x7E) ushr 1) in 16..23 }
+                } else {
+                    frameNalus.any { (it[0].toInt() and 0x1F) == 5 }
                 }
-            }
-        }
+                if (awaitingKeyframe && !isKeyframe) {
+                    framesDropped.incrementAndGet()
+                    return
+                }
+                if (isKeyframe) awaitingKeyframe = false
 
-        val haveParams = cachedSps != null && cachedPps != null && (!hevc || cachedVps != null)
-        if (!isConfigured && haveParams && surface != null) {
-            configureCachedCodec()
-        }
-
-        if (isStarted && frameNalus.isNotEmpty()) {
-            val isKeyframe = if (hevc) {
-                frameNalus.any { ((it[0].toInt() and 0x7E) ushr 1) in 16..23 }
-            } else {
-                frameNalus.any { (it[0].toInt() and 0x1F) == 5 }
+                val prefix = if (isKeyframe) {
+                    listOfNotNull(vps ?: cachedVps, sps ?: cachedSps, pps ?: cachedPps)
+                } else {
+                    listOfNotNull(vps, sps, pps)
+                }
+                frameQueue.put(FrameData(toAnnexB(prefix, frameNalus), ptsUs))
             }
-            if (awaitingKeyframe && !isKeyframe) {
-                framesDropped++
-                return
-            }
-            if (isKeyframe) awaitingKeyframe = false
-
-            val prefix = if (isKeyframe) {
-                listOfNotNull(vps ?: cachedVps, sps ?: cachedSps, pps ?: cachedPps)
-            } else {
-                listOfNotNull(vps, sps, pps)
-            }
-            frameQueue.put(FrameData(toAnnexB(prefix, frameNalus), ptsUs))
         }
     }
 
@@ -305,9 +320,14 @@ class VideoDecoder {
     private fun hasCachedParameters(): Boolean =
         cachedSps != null && cachedPps != null && (streamIsHevc != true || cachedVps != null)
 
+    @Synchronized
     private fun configureCachedCodec() {
+        if (isConfigured) return
         if (!hasCachedParameters() || surface == null) return
-        configureCodec(cachedSps!!, cachedPps!!)
+        val sps = cachedSps ?: return
+        val pps = cachedPps ?: return
+        if (streamIsHevc == true && cachedVps == null) return
+        configureCodec(sps, pps)
     }
 
     @Synchronized
@@ -343,54 +363,47 @@ class VideoDecoder {
             } else {
                 Log.i(TAG, "SPS reports ${codedWidth}x$codedHeight")
             }
-            // Two attempts: the tuned low-latency setup first, then a plain one. The tuned
-            // path is built around Qualcomm (its vendor keys, an unthrottled operating rate,
-            // the dedicated .low_latency decoder), and a chip that refuses any of it makes
-            // configure() or start() throw. There used to be no second attempt, so on such a
-            // device the codec never came up: the Mac saw a connected display and streamed
-            // into it, and the receiver showed black for good (issue #63, a Kirin tablet).
-            // Once the plain setup is the one that works, later rebuilds go straight to it.
-            val attempts = if (preferPlainDecoder) listOf(true) else listOf(false, true)
-            for (plain in attempts) {
-                var started: MediaCodec? = null
-                var selectedName: String? = null
-                for (candidate in chooseDecoders(mime)) {
-                    Log.i(
-                        TAG,
-                        "Trying decoder ${candidate.info.name} hardware=${candidate.hardware} " +
-                            "lowLatency=${candidate.lowLatencyFeature}${if (plain) " (plain setup)" else ""}"
-                    )
-                    val candidateDecoder = startDecoder(
-                        mime, hevc, sps, pps, codedWidth, codedHeight, outputSurface, plain, candidate
-                    )
-                    if (candidateDecoder != null) {
-                        started = candidateDecoder
-                        selectedName = candidate.info.name
-                        break
-                    }
+            // Walk the ranked fallback order: hardware before software, tuned before plain,
+            // and MediaCodec's MIME default as the very last resort. The tuned path is built
+            // around Qualcomm (its vendor keys, an unthrottled operating rate, the dedicated
+            // .low_latency decoder), and a chip that refuses any of it makes configure() or
+            // start() throw. Once the plain setup is the one that works, later rebuilds skip
+            // every tuned step (issue #63, a Kirin tablet).
+            val ranked = chooseDecoders(mime)
+            val attempts = buildDecoderAttemptOrder(ranked.map { it.candidate }, preferPlainDecoder)
+            for (attempt in attempts) {
+                val candidate = attempt.candidate
+                val selected = candidate?.let { wanted ->
+                    ranked.firstOrNull { it.candidate.name == wanted.name }
                 }
-                if (started == null) {
-                    Log.i(TAG, "No ranked decoder available for $mime; using default${if (plain) " (plain setup)" else ""}")
-                    started = startDecoder(
-                        mime, hevc, sps, pps, codedWidth, codedHeight, outputSurface, plain, null
-                    )
+                if (candidate != null && selected == null) continue
+                val setup = if (attempt.plain) "plain" else "tuned"
+                val kind = when {
+                    candidate == null -> "default"
+                    candidate.softwareOnly -> "software"
+                    else -> "hardware"
                 }
-                if (started != null) {
-                    codec = started
+                val componentName = candidate?.name ?: "default"
+                Log.i(TAG, "Trying decoder $componentName ($kind, $setup setup)")
+                val decoder = startDecoder(
+                    mime, hevc, sps, pps, codedWidth, codedHeight, outputSurface, attempt.plain, selected
+                )
+                if (decoder != null) {
+                    codec = decoder
                     isConfigured = true
                     isStarted = true
                     activeCodecFps = expectedFps
                     _hdrActive.value = hevcSpsInfo?.isHdr == true
                     lastRenderNs = 0
                     lastLoggedOutputFormat = null
-                    if (plain && !preferPlainDecoder) {
+                    if (attempt.plain && !preferPlainDecoder) {
                         Log.w(TAG, "Tuned decoder setup refused; running with the plain one")
                         preferPlainDecoder = true
                     }
                     Log.d(
                         TAG,
-                        "Codec configured and started${if (plain) " (plain setup)" else ""}: " +
-                            "${selectedName ?: "default"} at ${expectedFps}Hz"
+                        "Decoder started: component=$componentName kind=$kind setup=$setup " +
+                            "at ${expectedFps}Hz"
                     )
                     startDecoderLoop()
                     startDrainLoop()
@@ -562,9 +575,10 @@ class VideoDecoder {
 
     private data class SelectedCodec(
         val info: MediaCodecInfo,
-        val hardware: Boolean,
-        val lowLatencyFeature: Boolean
-    )
+        val candidate: DecoderCandidate
+    ) {
+        val lowLatencyFeature: Boolean get() = candidate.lowLatencyFeature
+    }
 
     private fun chooseDecoders(mime: String): List<SelectedCodec> {
         val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
@@ -588,18 +602,26 @@ class VideoDecoder {
             }
         return rankDecoderCandidates(candidates.map { it.first }).mapNotNull { winner ->
             candidates.firstOrNull { it.first.name == winner.name }?.let { (_, info) ->
-                SelectedCodec(info, winner.hardwareAccelerated, winner.lowLatencyFeature)
+                SelectedCodec(info, winner)
             }
         }
     }
 
     private fun isHardware(info: MediaCodecInfo): Boolean =
-        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isHardwareAccelerated) ||
-            (!info.name.startsWith("c2.android.") && !info.name.startsWith("omx.google."))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            info.isHardwareAccelerated
+        } else {
+            !info.name.startsWith("c2.android.", ignoreCase = true) &&
+                !info.name.startsWith("omx.google.", ignoreCase = true)
+        }
 
     private fun isSoftware(info: MediaCodecInfo): Boolean =
-        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isSoftwareOnly) ||
-            info.name.startsWith("c2.android.") || info.name.startsWith("omx.google.")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            info.isSoftwareOnly
+        } else {
+            info.name.startsWith("c2.android.", ignoreCase = true) ||
+                info.name.startsWith("omx.google.", ignoreCase = true)
+        }
 
     private fun isVendor(info: MediaCodecInfo): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || info.isVendor
@@ -625,19 +647,21 @@ class VideoDecoder {
 
     private fun startDrainLoop() {
         drainJob?.cancel()
-        lastStatsTime = System.currentTimeMillis()
-        framesFed = 0
-        framesRendered = 0
-        framesDropped = 0
-        framesDwellCount = 0
-        dwellTotalUs = 0
-        dwellMaxUs = 0
+        framesFed.set(0)
+        framesRendered.set(0)
+        framesDropped.set(0)
         synchronized(feedTimesLock) { feedTimesNs.clear() }
 
         val decoder = codec ?: return
 
         // Output thread: renders decoded frames immediately
         drainJob = scope.launch {
+            // Dwell accumulators belong to this coroutine alone — nothing else reads or
+            // writes them, so they don't need to be shared fields.
+            var framesDwellCount = 0L
+            var dwellTotalUs = 0L
+            var dwellMaxUs = 0L
+            var lastStatsTime = System.currentTimeMillis()
             val bufferInfo = MediaCodec.BufferInfo()
             while (isActive && isStarted && codec === decoder) {
                 try {
@@ -654,7 +678,7 @@ class VideoDecoder {
                                 dwellMaxUs = maxOf(dwellMaxUs, dwellUs)
                             }
                             decoder.releaseOutputBuffer(outputIndex, true)
-                            framesRendered++
+                            framesRendered.incrementAndGet()
                             lastRenderNs = System.nanoTime()
                         }
                         outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -667,7 +691,7 @@ class VideoDecoder {
                     val now = System.currentTimeMillis()
                     if (now - lastStatsTime >= 1000) {
                         val dwellAvgUs = if (framesDwellCount > 0) dwellTotalUs / framesDwellCount else 0
-                        Log.d("BCStats", "Stats: fed=$framesFed rendered=$framesRendered dropped=$framesDropped queued=${frameQueue.size} dwellAvgUs=$dwellAvgUs dwellMaxUs=$dwellMaxUs")
+                        Log.d("BCStats", "Stats: fed=${framesFed.get()} rendered=${framesRendered.get()} dropped=${framesDropped.get()} queued=${frameQueue.size} dwellAvgUs=$dwellAvgUs dwellMaxUs=$dwellMaxUs")
                         framesDwellCount = 0
                         dwellTotalUs = 0
                         dwellMaxUs = 0
@@ -767,7 +791,7 @@ class VideoDecoder {
         if (!isStarted || codec !== decoder) return
         if (inputIndex >= 0) {
             val inputBuffer = decoder.getInputBuffer(inputIndex) ?: run {
-                framesDropped++
+                framesDropped.incrementAndGet()
                 awaitingKeyframe = true
                 requestKeyframeIfNeeded()
                 return
@@ -776,7 +800,7 @@ class VideoDecoder {
 
             if (data.size > inputBuffer.capacity()) {
                 Log.w(TAG, "Frame too large: ${data.size} > ${inputBuffer.capacity()}")
-                framesDropped++
+                framesDropped.incrementAndGet()
                 awaitingKeyframe = true
                 try {
                     decoder.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
@@ -792,12 +816,12 @@ class VideoDecoder {
             try {
                 decoder.queueInputBuffer(inputIndex, 0, data.size, ptsUs, 0)
             } catch (e: Exception) {
-                framesDropped++
+                framesDropped.incrementAndGet()
                 awaitingKeyframe = true
                 requestKeyframeIfNeeded()
                 throw e
             }
-            framesFed++
+            framesFed.incrementAndGet()
             synchronized(feedTimesLock) {
                 feedTimesNs[ptsUs] = System.nanoTime()
                 while (feedTimesNs.size > 2048) feedTimesNs.pollFirstEntry()

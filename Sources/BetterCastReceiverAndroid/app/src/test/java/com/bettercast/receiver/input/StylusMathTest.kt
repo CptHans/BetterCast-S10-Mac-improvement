@@ -39,6 +39,20 @@ class StylusMathTest {
     }
 
     @Test
+    fun altitudeFromTiltFallsBackToPerpendicularForNonFiniteInput() {
+        assertEquals(Math.PI / 2.0, StylusMath.altitudeFromTilt(Double.NaN), 0.0)
+        assertEquals(Math.PI / 2.0, StylusMath.altitudeFromTilt(Double.POSITIVE_INFINITY), 0.0)
+        assertEquals(Math.PI / 2.0, StylusMath.altitudeFromTilt(Double.NEGATIVE_INFINITY), 0.0)
+    }
+
+    @Test
+    fun azimuthFromOrientationFallsBackToZeroForNonFiniteInput() {
+        assertEquals(0.0, StylusMath.azimuthFromOrientation(Double.NaN), 0.0)
+        assertEquals(0.0, StylusMath.azimuthFromOrientation(Double.POSITIVE_INFINITY), 0.0)
+        assertEquals(0.0, StylusMath.azimuthFromOrientation(Double.NEGATIVE_INFINITY), 0.0)
+    }
+
+    @Test
     fun clampPressureBoundsAndHandlesNaN() {
         assertEquals(0.0, StylusMath.clampPressure(-0.5f), 0.0)
         assertEquals(0.0, StylusMath.clampPressure(0.0f), 0.0)

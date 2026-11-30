@@ -339,8 +339,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var displayModeId = 0
-
     /**
      * Ask the window manager for a display mode that matches the stream's frame rate.
      *
@@ -370,9 +368,11 @@ class MainActivity : ComponentActivity() {
                     .thenByDescending { it.refreshRate }
             ) ?: native
 
-        if (selected != null && displayModeId != selected.modeId) {
+        // Compare against the window rather than a cached id: a rotation or config change
+        // rebuilds the window and drops the preferred mode, so the cache would say
+        // "already applied" and leave the panel at the default rate.
+        if (selected != null && window.attributes.preferredDisplayModeId != selected.modeId) {
             window.attributes = window.attributes.apply { preferredDisplayModeId = selected.modeId }
-            displayModeId = selected.modeId
             Log.i(
                 TAG,
                 "Requested window display mode ${selected.physicalWidth}x${selected.physicalHeight} " +
@@ -383,9 +383,12 @@ class MainActivity : ComponentActivity() {
 
     /** Hand the panel back to the system's own mode choice when no stream is live. */
     private fun restoreDisplayMode() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || displayModeId == 0) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            window.attributes.preferredDisplayModeId == 0
+        ) {
+            return
+        }
         window.attributes = window.attributes.apply { preferredDisplayModeId = 0 }
-        displayModeId = 0
         Log.i(TAG, "Restored default window display mode")
     }
 

@@ -39,4 +39,40 @@ class DecoderRankingTest {
         assertEquals("c2.vendor.avc.decoder", ranked.first().name)
         assertEquals("c2.android.avc.decoder", ranked.last().name)
     }
+
+    @Test fun attemptOrderTriesHardwareTunedThenPlainBeforeSoftware() {
+        val hardware = DecoderCandidate("omx.vendor.avc.decoder", true, false, true, false)
+        val software = DecoderCandidate("c2.android.avc.decoder", false, true, false, false)
+        val order = buildDecoderAttemptOrder(listOf(hardware, software))
+
+        assertEquals(
+            listOf(
+                DecoderAttempt(hardware, false),
+                DecoderAttempt(hardware, true),
+                DecoderAttempt(software, false),
+                DecoderAttempt(software, true),
+                DecoderAttempt(null, true)
+            ),
+            order
+        )
+        assertEquals(DecoderAttempt(hardware, true), order[1])
+        assertEquals(DecoderAttempt(software, false), order[2])
+        assertEquals(DecoderAttempt(null, true), order.last())
+    }
+
+    @Test fun preferPlainSkipsTunedButKeepsHardwareBeforeSoftware() {
+        val hardware = DecoderCandidate("omx.vendor.avc.decoder", true, false, true, false)
+        val software = DecoderCandidate("c2.android.avc.decoder", false, true, false, false)
+        val order = buildDecoderAttemptOrder(listOf(hardware, software), preferPlain = true)
+
+        assertEquals(
+            listOf(
+                DecoderAttempt(hardware, true),
+                DecoderAttempt(software, true),
+                DecoderAttempt(null, true)
+            ),
+            order
+        )
+        assertEquals(DecoderAttempt(null, true), order.last())
+    }
 }

@@ -8,7 +8,8 @@ object StylusMath {
     private const val TWO_PI = 2.0 * Math.PI
 
     /** Android reports tilt away from the screen normal, the contract wants the angle to the surface. */
-    fun altitudeFromTilt(tiltRad: Double): Double = (Math.PI / 2.0) - tiltRad
+    fun altitudeFromTilt(tiltRad: Double): Double =
+        if (!tiltRad.isFinite()) Math.PI / 2.0 else (Math.PI / 2.0) - tiltRad
 
     /**
      * Android's AXIS_ORIENTATION is 0 when the pen top points to the screen top;
@@ -16,6 +17,7 @@ object StylusMath {
      * Result is normalized to (-PI, PI].
      */
     fun azimuthFromOrientation(orientationRad: Double): Double {
+        if (!orientationRad.isFinite()) return 0.0
         var azimuth = (orientationRad - Math.PI / 2.0) % TWO_PI
         if (azimuth <= -Math.PI) azimuth += TWO_PI
         if (azimuth > Math.PI) azimuth -= TWO_PI
