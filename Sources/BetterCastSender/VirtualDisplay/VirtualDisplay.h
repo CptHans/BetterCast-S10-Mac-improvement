@@ -17,4 +17,6 @@
 /// `pointModes`, when non-empty, replaces the single default mode with this list of
 /// sizes in points (NSValue-wrapped NSSize), first entry = the mode the display starts
 /// in. The framebuffer is sized to hold the largest of them.
-id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, NSString *name, unsigned int serialNum, int refreshRate, NSArray<NSValue *> *pointModes);
+/// `wideColorGamut` and `hdrEnabled` switch the display to a Display P3 colour space;
+/// `hdrEnabled` also advertises every mode with a PQ transfer function.
+id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, NSString *name, unsigned int serialNum, int refreshRate, NSArray<NSValue *> *pointModes, BOOL wideColorGamut, BOOL hdrEnabled);

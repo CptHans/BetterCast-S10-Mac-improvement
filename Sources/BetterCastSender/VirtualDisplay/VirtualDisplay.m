@@ -14,6 +14,7 @@
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 
 #import "CGVirtualDisplay.h"
 #import "CGVirtualDisplayDescriptor.h"
@@ -22,7 +23,23 @@
 
 #import "VirtualDisplay.h"
 
-id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, NSString *name, unsigned int serialNum, int refreshRate, NSArray<NSValue *> *pointModes) {
+typedef CGError (*SLSSetDisplayColorSpaceFunction)(CGDirectDisplayID, CGColorSpaceRef);
+
+/// The public CGVirtualDisplay API only lands the display in the default (sRGB) colour
+/// space; wide-colour/HDR capture needs the display itself to be in Display P3 so the
+/// compositor hands us wide-gamut surfaces. SkyLight is private, so look the symbol up
+/// at runtime and keep the display usable if it is ever missing.
+static void setDisplayP3ColorSpace(CGDirectDisplayID displayID) {
+    void *skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL);
+    if (!skyLight) return;
+    SLSSetDisplayColorSpaceFunction setColorSpace = dlsym(skyLight, "SLSSetDisplayColorSpace");
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+    if (setColorSpace && colorSpace) setColorSpace(displayID, colorSpace);
+    if (colorSpace) CFRelease(colorSpace);
+    dlclose(skyLight);
+}
+
+id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, NSString *name, unsigned int serialNum, int refreshRate, NSArray<NSValue *> *pointModes, BOOL wideColorGamut, BOOL hdrEnabled) {
 
     CGVirtualDisplaySettings *settings = [[CGVirtualDisplaySettings alloc] init];
     settings.hiDPI = hiDPI;
@@ -55,27 +72,36 @@ id createVirtualDisplay(int width, int height, int ppi, BOOL hiDPI, NSString *na
     CGVirtualDisplay *display = [[CGVirtualDisplay alloc] initWithDescriptor:descriptor];
 
     double hz = refreshRate > 0 ? refreshRate : 60;
-    NSMutableArray<CGVirtualDisplayMode *> *modes = [NSMutableArray array];
-    for (NSValue *value in pointModes) {
-        NSSize size = value.sizeValue;
-        [modes addObject:[[CGVirtualDisplayMode alloc] initWithWidth:(unsigned int)size.width
-                                                              height:(unsigned int)size.height
-                                                         refreshRate:hz]];
-    }
-    if (modes.count == 0) {
+    NSMutableArray<NSValue *> *modeSizes = [NSMutableArray arrayWithArray:pointModes];
+    if (modeSizes.count == 0) {
         unsigned int modeWide = width, modeHigh = height;
         if (settings.hiDPI) {
             modeWide /= 2;
             modeHigh /= 2;
         }
-        [modes addObject:[[CGVirtualDisplayMode alloc] initWithWidth:modeWide
-                                                              height:modeHigh
-                                                         refreshRate:hz]];
+        [modeSizes addObject:[NSValue valueWithSize:NSMakeSize(modeWide, modeHigh)]];
+    }
+
+    // The private transfer-function argument is how a mode advertises HDR; 1 is the PQ
+    // (SMPTE ST 2084) curve that our HEVC Main10 stream carries.
+    NSMutableArray<CGVirtualDisplayMode *> *modes = [NSMutableArray array];
+    for (NSValue *value in modeSizes) {
+        NSSize size = value.sizeValue;
+        CGVirtualDisplayMode *mode = hdrEnabled
+            ? [[CGVirtualDisplayMode alloc] initWithWidth:(unsigned int)size.width
+                                                   height:(unsigned int)size.height
+                                              refreshRate:hz
+                                         transferFunction:1]
+            : [[CGVirtualDisplayMode alloc] initWithWidth:(unsigned int)size.width
+                                                   height:(unsigned int)size.height
+                                              refreshRate:hz];
+        [modes addObject:mode];
     }
     settings.modes = modes;
 
     if (![display applySettings:settings])
         return nil;
 
+    if (wideColorGamut || hdrEnabled) setDisplayP3ColorSpace(display.displayID);
     return display;
 }

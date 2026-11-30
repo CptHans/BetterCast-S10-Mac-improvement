@@ -116,7 +116,9 @@ class VirtualDisplayManager {
     /// - Returns: The CGDirectDisplayID of the created virtual display, or nil if creation failed
     /// - Parameter pointModes: "looks like" sizes to offer in System Settings, the first
     ///   being the one the display starts in. Empty for the single mode `resolution` implies.
-    func createDisplay(resolution: Resolution, refreshRate: Int = 60, pointModes: [PixelSize] = []) -> CGDirectDisplayID? {
+    /// - Parameter wideColorGamut: request a Display P3 colour space for the display.
+    /// - Parameter hdrEnabled: additionally advertise HDR (PQ) modes; implies wide colour.
+    func createDisplay(resolution: Resolution, refreshRate: Int = 60, pointModes: [PixelSize] = [], wideColorGamut: Bool = false, hdrEnabled: Bool = false) -> CGDirectDisplayID? {
         return createDisplay(
             width: resolution.width,
             height: resolution.height,
@@ -124,12 +126,14 @@ class VirtualDisplayManager {
             hiDPI: resolution.hiDPI,
             name: resolution.name,
             refreshRate: refreshRate,
-            pointModes: pointModes
+            pointModes: pointModes,
+            wideColorGamut: wideColorGamut,
+            hdrEnabled: hdrEnabled
         )
     }
     
     /// Creates a virtual display with custom parameters
-    func createDisplay(width: Int, height: Int, ppi: Int, hiDPI: Bool, name: String, refreshRate: Int = 60, pointModes: [PixelSize] = []) -> CGDirectDisplayID? {
+    func createDisplay(width: Int, height: Int, ppi: Int, hiDPI: Bool, name: String, refreshRate: Int = 60, pointModes: [PixelSize] = [], wideColorGamut: Bool = false, hdrEnabled: Bool = false) -> CGDirectDisplayID? {
         // Call the Objective-C function
         guard let display = createVirtualDisplay(
             Int32(width),
@@ -139,7 +143,9 @@ class VirtualDisplayManager {
             name,
             serialNum,
             Int32(refreshRate),
-            pointModes.map { NSValue(size: NSSize(width: $0.width, height: $0.height)) }
+            pointModes.map { NSValue(size: NSSize(width: $0.width, height: $0.height)) },
+            wideColorGamut,
+            hdrEnabled
         ) else {
             LogManager.shared.log("VirtualDisplayManager: Failed to create virtual display")
             return nil
@@ -151,7 +157,7 @@ class VirtualDisplayManager {
         // The CGVirtualDisplay object has a displayID property
         if let displayIDValue = (display as AnyObject).value(forKey: "displayID") as? UInt32 {
             self.displayID = displayIDValue
-            LogManager.shared.log("VirtualDisplayManager: Created virtual display with ID \(displayIDValue)")
+            LogManager.shared.log("VirtualDisplayManager: Created \(hdrEnabled ? "HDR BT.2020 PQ" : (wideColorGamut ? "wide-color SDR" : "sRGB")) virtual display with ID \(displayIDValue)")
             return displayIDValue
         }
         
