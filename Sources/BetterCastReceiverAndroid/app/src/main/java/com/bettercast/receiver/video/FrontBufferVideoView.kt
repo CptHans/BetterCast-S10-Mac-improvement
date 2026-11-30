@@ -53,6 +53,7 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
         private const val TAG = "BCFront"
         private const val COMMIT_INTERVAL_NS = 1_000_000_000L
         private const val FINISH_SAMPLE_EVERY = 60
+        private const val DEFAULT_START_OFFSET_NS = 300_000L
 
         private val VERTEX_SHADER = """
             uniform mat4 uMvp;
@@ -354,7 +355,63 @@ class FrontBufferVideoView(context: Context) : FrameLayout(context) {
             }
         }
 
-        renderer.renderFrontBufferedLayer(Unit)
+        if (vsyncAligned) scheduleAlignedDraw() else renderer.renderFrontBufferedLayer(Unit)
+    }
+
+    // ---- refresh-aligned drawing ("beam racing") ------------------------------------
+    // Drawing into the front buffer while the panel scans it out tears when the scan line
+    // passes the region being drawn. The panel scans top→bottom over one refresh (8.3 ms at
+    // 120 Hz) and the GPU draws the whole frame in ~3 ms, so a draw that starts just after a
+    // refresh begins stays ahead of the scan line: every refresh shows one whole frame.
+    private val vsyncAligned: Boolean
+        get() = alignedFlagCache.get()
+    private val alignedFlagCache = object {
+        @Volatile var value = true
+        @Volatile var checkedNs = 0L
+        fun get(): Boolean {
+            val now = SystemClock.elapsedRealtimeNanos()
+            if (now - checkedNs > 1_000_000_000L) {
+                checkedNs = now
+                val dir = com.bettercast.receiver.video.FrameDump.dir
+                // Default ON; debug builds can switch it off with files/bc_fb_vsync_off and
+                // tune the start offset (µs after the refresh begins) in files/bc_fb_offset_us.
+                value = dir == null || !java.io.File(dir, "bc_fb_vsync_off").exists()
+                offsetNs = dir?.let { java.io.File(it, "bc_fb_offset_us") }
+                    ?.takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()?.times(1000)
+                    ?: DEFAULT_START_OFFSET_NS
+            }
+            return value
+        }
+    }
+    @Volatile private var offsetNs = DEFAULT_START_OFFSET_NS
+    private var choreographer: android.view.Choreographer? = null
+    private var glHandler: Handler? = null
+    private val alignedPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val drawRunnable = Runnable {
+        alignedPending.set(false)
+        if (!released) renderer.renderFrontBufferedLayer(Unit)
+    }
+
+    /** Runs on the GL thread (it has a Looper). Coalesces frames that arrive in one refresh. */
+    private fun scheduleAlignedDraw() {
+        if (!alignedPending.compareAndSet(false, true)) return
+        val c = choreographer ?: android.view.Choreographer.getInstance().also { choreographer = it }
+        val h = glHandler ?: Handler(Looper.myLooper() ?: Looper.getMainLooper()).also { glHandler = it }
+        c.postFrameCallback { vsyncNs ->
+            val period = refreshPeriodNs()
+            val now = System.nanoTime()
+            // Next hardware refresh start at or after now, plus a small offset.
+            var target = vsyncNs + offsetNs
+            while (target < now) target += period
+            val delayMs = (target - now) / 1_000_000.0
+            if (delayMs < 0.5) drawRunnable.run()
+            else h.postAtTime(drawRunnable, SystemClock.uptimeMillis() + kotlin.math.ceil(delayMs).toLong()) // never early: early = tearing
+        }
+    }
+
+    private fun refreshPeriodNs(): Long {
+        val rate = surfaceView.display?.refreshRate ?: 120f
+        return (1_000_000_000.0 / rate).toLong()
     }
 
     /** Runs on the GL thread, with the destination frame buffer already bound. */
