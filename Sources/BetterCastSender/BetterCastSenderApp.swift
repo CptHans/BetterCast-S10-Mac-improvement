@@ -3831,6 +3831,16 @@ class NetworkClient: ObservableObject, VideoEncoderDelegate, AudioEncoderDelegat
         LogManager.shared.log("Sender: App Starting")
         observeScreenArrangement()
         observeDisplayWake()
+        // CM fork, for scripted A/B tests of the cm.capture.* / cm.encode.* knobs: the
+        // same rebuild "Apply Settings" does, triggered by
+        // `hu.cmst.bettercast.applySettings` (a distributed notification, local only).
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("hu.cmst.bettercast.applySettings"), object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isConnected else { return }
+            LogManager.shared.log("Sender: applySettings requested by notification")
+            self.updateStreamResolution()
+        }
         
         // We can't monitor recursively in init easily, but we can start it.
         interfaceMonitor.pathUpdateHandler = { [weak self] path in
