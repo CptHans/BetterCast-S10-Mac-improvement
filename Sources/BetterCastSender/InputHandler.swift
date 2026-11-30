@@ -50,6 +50,7 @@ class InputHandler {
             connections.formUnion(self.rightButtonDown)
             connections.formUnion(self.stylusStates.keys)
             connections.formUnion(self.lastPoint.keys)
+            connections.formUnion(self.activeGestures.keys)
             for id in connections { self.connectionClosedLocked(id) }
             self.displayBoundsMap.removeAll()
         }
@@ -149,6 +150,12 @@ class InputHandler {
         case .keyUp:
             postKeyboardEvent(keyCode: event.keyCode, keyDown: false)
         case .scrollWheel:
+            // A phase field marks a native trackpad gesture; without it the receiver is
+            // older and the legacy keyCode mapping below still applies.
+            if let rawPhase = event.phase {
+                handleNativeGesture(event: event, rawPhase: rawPhase, point: point, connectionId: connectionId)
+                break
+            }
             switch event.keyCode {
             case 1:
                 // Pinch-to-zoom: simulate Cmd+scroll (standard zoom gesture for most apps)
@@ -203,6 +210,79 @@ class InputHandler {
     /// Per connection, because several devices drive their own displays at once.
     private var leftButtonDown: Set<UUID> = []
     private var rightButtonDown: Set<UUID> = []
+
+    // MARK: - Native gestures
+
+    private enum NativeGesture {
+        case magnify
+        case rotate
+    }
+
+    /// The magnify or rotate gesture each connection currently has open, so a disconnect
+    /// can cancel it. One gesture at a time per connection.
+    private var activeGestures: [UUID: NativeGesture] = [:]
+
+    /// A receiver-side native gesture step: `phase` is present only on these events.
+    ///
+    /// On `began` the pointer is moved to the gesture centroid first, so the window under
+    /// the fingers gets the gesture rather than whatever window the cursor happened to be
+    /// over. Then each step is posted as a CGEvent type 29 gesture (see GestureInjector).
+    private func handleNativeGesture(event: InputEvent, rawPhase: Int, point: CGPoint, connectionId: UUID) {
+        guard let phase = GesturePhase(rawValue: rawPhase) else {
+            LogManager.shared.log("InputHandler: gesture with unknown phase \(rawPhase) keyCode=\(event.keyCode) — ignored")
+            return
+        }
+
+        let gesture: NativeGesture
+        switch event.keyCode {
+        case 1: gesture = .magnify
+        case 2: gesture = .rotate
+        default:
+            // A phase on any other keyCode has no native meaning; keeping the legacy
+            // mapping would inject a plain scroll into the middle of a gesture.
+            LogManager.shared.log("InputHandler: gesture with unknown keyCode \(event.keyCode) phase=\(rawPhase) — ignored")
+            return
+        }
+
+        // The receiver promises one gesture at a time, but a missed end would leave the
+        // previous kind open in the app. Cancel a different open gesture before starting.
+        if let active = activeGestures[connectionId], active != gesture {
+            cancelGesture(active, connectionId: connectionId, reason: "replaced by the other gesture")
+        }
+
+        switch phase {
+        case .began:
+            postMouseEvent(type: .mouseMoved, point: point, button: .left)
+            activeGestures[connectionId] = gesture
+        case .changed:
+            // Tolerate a lost `began`: still post, and track so a disconnect cancels it.
+            if activeGestures[connectionId] == nil {
+                activeGestures[connectionId] = gesture
+            }
+        case .ended, .cancelled:
+            activeGestures[connectionId] = nil
+        }
+
+        switch gesture {
+        case .magnify:
+            GestureInjector.magnify(delta: event.deltaY, phase: phase)
+        case .rotate:
+            GestureInjector.rotate(degrees: event.deltaX, phase: phase)
+        }
+    }
+
+    /// End an open gesture with the cancelled phase, so apps do not keep waiting for a
+    /// gesture that will never finish. No position is needed: gesture events carry none.
+    private func cancelGesture(_ gesture: NativeGesture, connectionId: UUID, reason: String) {
+        activeGestures.removeValue(forKey: connectionId)
+        LogManager.shared.log("InputHandler: cancelling active gesture for conn=\(connectionId.uuidString.prefix(8)) (\(reason))")
+        switch gesture {
+        case .magnify:
+            GestureInjector.magnify(delta: 0, phase: .cancelled)
+        case .rotate:
+            GestureInjector.rotate(degrees: 0, phase: .cancelled)
+        }
+    }
 
     /// Last point each connection posted, used to release its buttons on disconnect.
     private var lastPoint: [UUID: CGPoint] = [:]
@@ -380,6 +460,12 @@ class InputHandler {
 
     private func connectionClosedLocked(_ connectionId: UUID) {
         let point = lastPoint[connectionId] ?? currentCursorPoint()
+
+        // A connection that vanishes mid-pinch would otherwise leave the app in gesture
+        // mode forever, waiting for a changed/ended that never comes.
+        if let gesture = activeGestures[connectionId] {
+            cancelGesture(gesture, connectionId: connectionId, reason: "connection closed")
+        }
 
         if let state = stylusStates.removeValue(forKey: connectionId) {
             if state.buttonDown != .none {

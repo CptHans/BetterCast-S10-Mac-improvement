@@ -50,9 +50,19 @@ struct InputEvent: Codable {
     /// True while the pen is used as an eraser.
     let eraser: Bool?
 
+    /// Phase of a native trackpad gesture: 1 began, 2 changed, 4 ended, 8 cancelled.
+    ///
+    /// Only scrollWheel events (type 7) carry it, and its presence is what marks them as
+    /// gestures rather than legacy scroll input: keyCode 1 is then a magnify (deltaY =
+    /// scale change) and keyCode 2 a rotate (deltaX = degrees, counter-clockwise
+    /// positive). Receivers that predate this omit it, and the Mac keeps the old
+    /// ⌘+scroll / ⌃+horizontal-scroll mapping.
+    let phase: Int?
+
     private static var nextId: UInt64 = 0
 
-    init(type: InputEventType, x: Double = 0, y: Double = 0, keyCode: UInt16 = 0, deltaX: Double = 0, deltaY: Double = 0, eventId: UInt64? = nil, deviceName: String? = nil, clickCount: Int? = nil, pressure: Double? = nil, altitude: Double? = nil, azimuth: Double? = nil, inRange: Bool? = nil, eraser: Bool? = nil) {
+    init(type: InputEventType, x: Double = 0, y: Double = 0, keyCode: UInt16 = 0, deltaX: Double = 0, deltaY: Double = 0, eventId: UInt64? = nil, deviceName: String? = nil, clickCount: Int? = nil, pressure: Double? = nil, altitude: Double? = nil, azimuth: Double? = nil, inRange: Bool? = nil, eraser: Bool? = nil, phase: Int? = nil) {
+        self.phase = phase
         self.clickCount = clickCount
         self.pressure = pressure
         self.altitude = altitude
