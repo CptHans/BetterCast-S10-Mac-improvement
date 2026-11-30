@@ -63,6 +63,7 @@ import com.bettercast.receiver.ui.theme.BC
 import com.bettercast.receiver.ui.theme.BetterCastReceiverTheme
 import com.bettercast.receiver.viewmodel.ReceiverState
 import com.bettercast.receiver.viewmodel.ReceiverViewModel
+import kotlin.math.abs
 
 enum class AppMode { RECEIVER, SENDER }
 
@@ -188,6 +189,22 @@ class MainActivity : ComponentActivity() {
             val themeMode by receiverViewModel.settings.themeMode.collectAsState()
             BetterCastReceiverTheme(themeMode = themeMode) {
                 val requestProjection by senderViewModel.requestProjection.collectAsState()
+                val receiverState by receiverViewModel.state.collectAsState()
+                val streamFps by receiverViewModel.streamFps.collectAsState()
+                val hdrActive by receiverViewModel.hdrActive.collectAsState()
+
+                // Match the panel and window colour mode to the live stream. Outside a
+                // stream both go back to the device defaults, so setup screens and other
+                // apps are not left on a fast mode the user did not ask for.
+                LaunchedEffect(receiverState, streamFps, hdrActive) {
+                    if (receiverState == ReceiverState.CONNECTED) {
+                        selectDisplayMode(streamFps)
+                        applyColorMode(hdrActive)
+                    } else {
+                        restoreDisplayMode()
+                        applyColorMode(false)
+                    }
+                }
 
                 // Launch MediaProjection permission when requested by SenderViewModel
                 LaunchedEffect(requestProjection) {
@@ -224,6 +241,11 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         senderViewModel.onOrientationChanged()
+        // Rotating rebuilds the window and drops the preferred mode, so re-apply it.
+        if (receiverViewModel.state.value == ReceiverState.CONNECTED) {
+            selectDisplayMode(receiverViewModel.streamFps.value)
+            applyColorMode(receiverViewModel.hdrActive.value)
+        }
     }
 
     // ---- picture in picture ------------------------------------------------
@@ -314,6 +336,87 @@ class MainActivity : ComponentActivity() {
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private var displayModeId = 0
+
+    /**
+     * Ask the window manager for a display mode that matches the stream's frame rate.
+     *
+     * The mode has to keep the panel's native resolution: switching to a lower-resolution
+     * mode to gain Hz makes the whole UI (and the video with it) blurry. Among the modes
+     * at that resolution, capped at 120Hz, pick the refresh rate closest to the stream —
+     * 30 on a 60Hz panel lands on 60, 60 on a 120Hz panel lands on 60, and 120 lands on 120.
+     */
+    @Suppress("DEPRECATION") // defaultDisplay is the only accessor below API 30
+    private fun selectDisplayMode(streamFps: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val display = windowManager.defaultDisplay
+        val modes = display.supportedModes.toList()
+        val native = modes.firstOrNull { it.modeId == display.mode.modeId }
+        val nativeModes = modes.filter {
+            native != null && it.physicalWidth == native.physicalWidth &&
+                it.physicalHeight == native.physicalHeight
+        }
+        val targetModes = nativeModes.filter { it.refreshRate <= 120.0f + 0.01f }
+            .ifEmpty { nativeModes }
+        val selected = targetModes.minWithOrNull(
+            compareBy<android.view.Display.Mode> { abs(it.refreshRate - streamFps.toFloat()) }
+                .thenByDescending { it.refreshRate }
+        ) ?: modes.filter { it.refreshRate <= 120.0f + 0.01f }
+            .minWithOrNull(
+                compareBy<android.view.Display.Mode> { abs(it.refreshRate - streamFps.toFloat()) }
+                    .thenByDescending { it.refreshRate }
+            ) ?: native
+
+        if (selected != null && displayModeId != selected.modeId) {
+            window.attributes = window.attributes.apply { preferredDisplayModeId = selected.modeId }
+            displayModeId = selected.modeId
+            Log.i(
+                TAG,
+                "Requested window display mode ${selected.physicalWidth}x${selected.physicalHeight} " +
+                    "@ ${selected.refreshRate}Hz for stream ${streamFps}Hz"
+            )
+        }
+    }
+
+    /** Hand the panel back to the system's own mode choice when no stream is live. */
+    private fun restoreDisplayMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || displayModeId == 0) return
+        window.attributes = window.attributes.apply { preferredDisplayModeId = 0 }
+        displayModeId = 0
+        Log.i(TAG, "Restored default window display mode")
+    }
+
+    /**
+     * Switch the window between SDR and HDR output for the current stream.
+     *
+     * HDR needs all three: the stream is HDR, the panel has a wide colour gamut, and its
+     * HDR capabilities include one of the formats the stream may use (HDR10, HDR10+, HLG).
+     * Asking for HDR on a panel that cannot present it washes the picture out, so fall
+     * back to SDR with a warning instead.
+     */
+    @Suppress("DEPRECATION") // defaultDisplay is the only accessor below API 30
+    private fun applyColorMode(hdr: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val display = windowManager.defaultDisplay
+        val hdrDisplay = display.hdrCapabilities?.supportedHdrTypes?.any { type ->
+            type == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10 ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    type == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) ||
+                type == android.view.Display.HdrCapabilities.HDR_TYPE_HLG
+        } ?: false
+        val canPresentHdr = hdr && display.isWideColorGamut && hdrDisplay
+        val requestedMode = if (canPresentHdr) {
+            ActivityInfo.COLOR_MODE_HDR
+        } else {
+            if (hdr) Log.w(TAG, "HDR stream received but display cannot present HDR")
+            ActivityInfo.COLOR_MODE_DEFAULT
+        }
+        if (window.colorMode != requestedMode) {
+            window.colorMode = requestedMode
+            Log.i(TAG, "Window color mode: ${if (canPresentHdr) "HDR" else "default SDR"}")
         }
     }
 

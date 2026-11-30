@@ -1,6 +1,8 @@
 package com.bettercast.receiver.input
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicLong
 
 @Serializable
@@ -11,9 +13,22 @@ data class InputEvent(
     val keyCode: Int,
     val deltaX: Double,
     val deltaY: Double,
-    val eventId: Long
+    val eventId: Long,
+    val pressure: Double? = null,
+    val altitude: Double? = null,
+    val azimuth: Double? = null,
+    val inRange: Boolean? = null,
+    val eraser: Boolean? = null,
+    val clickCount: Int? = null
 ) {
     companion object {
+        /** Wire format: never emit null/default stylus fields so older Macs still decode. */
+        @OptIn(ExperimentalSerializationApi::class)
+        val wireJson: Json = Json {
+            encodeDefaults = false
+            explicitNulls = false
+        }
+
         const val TYPE_MOUSE_MOVE = 0
         const val TYPE_LEFT_MOUSE_DOWN = 1
         const val TYPE_LEFT_MOUSE_UP = 2
@@ -103,6 +118,32 @@ data class InputEvent(
             x = x, y = y,
             keyCode = 0, deltaX = deltaX, deltaY = deltaY,
             eventId = nextId()
+        )
+
+        fun stylus(
+            type: Int,
+            x: Double,
+            y: Double,
+            pressure: Double? = null,
+            altitude: Double? = null,
+            azimuth: Double? = null,
+            inRange: Boolean? = null,
+            eraser: Boolean? = null,
+            clickCount: Int? = null
+        ): InputEvent = InputEvent(
+            type = type,
+            x = x,
+            y = y,
+            keyCode = 0,
+            deltaX = 0.0,
+            deltaY = 0.0,
+            eventId = nextId(),
+            pressure = pressure,
+            altitude = altitude,
+            azimuth = azimuth,
+            inRange = inRange,
+            eraser = eraser,
+            clickCount = clickCount
         )
 
         fun isCritical(type: Int): Boolean = type in listOf(

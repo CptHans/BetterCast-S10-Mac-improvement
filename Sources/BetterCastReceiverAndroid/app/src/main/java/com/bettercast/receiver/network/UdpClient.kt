@@ -5,7 +5,6 @@ import com.bettercast.receiver.input.InputEvent
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -201,7 +200,7 @@ class UdpClient(private val port: Int) {
 
     fun sendInputEvent(event: InputEvent) {
         val repeatCount = if (InputEvent.isCritical(event.type)) 3 else 1
-        val json = Json.encodeToString(event)
+        val json = InputEvent.wireJson.encodeToString(event)
         val jsonBytes = json.toByteArray(Charsets.UTF_8)
 
         // Length-prefixed JSON (same format as TCP)

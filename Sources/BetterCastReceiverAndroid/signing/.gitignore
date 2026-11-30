@@ -1,0 +1,5 @@
+# The CM debug keystore is intentionally checked in so the Android build is
+# deterministic. `!` un-ignores it for git; `+` is the equivalent rsync rule
+# that clage build-run's `--filter=:- .gitignore` understands (it ignores `!`).
+!debug.keystore
++ debug.keystore

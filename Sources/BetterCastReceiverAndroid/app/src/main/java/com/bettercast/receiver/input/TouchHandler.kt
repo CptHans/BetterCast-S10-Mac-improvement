@@ -1,5 +1,6 @@
 package com.bettercast.receiver.input
 
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -64,6 +65,13 @@ class TouchHandler(
     private var hasVideoRect = false
 
     private val handler = Handler(Looper.getMainLooper())
+
+    private val stylusHandler = StylusHandler(
+        view = view,
+        normalizeInRect = ::normalizeStylusPoint,
+        clampToRect = ::clampStylusPoint,
+        onInputEvent = onInputEvent
+    )
 
     /**
      * Three fingers down reveals the on-screen controls, matching the iOS receiver.
@@ -177,7 +185,13 @@ class TouchHandler(
     })
 
     init {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            view.isAutoHandwritingEnabled = false
+        }
+        view.isFocusable = false
+        view.isFocusableInTouchMode = false
         view.setOnTouchListener { _, event -> handleTouch(event) }
+        view.setOnGenericMotionListener { _, event -> handleGenericMotion(event) }
     }
 
     fun updateVideoRect(left: Float, top: Float, width: Float, height: Float) {
@@ -189,16 +203,31 @@ class TouchHandler(
     }
 
     private fun handleTouch(event: MotionEvent): Boolean {
+        val toolType = event.getToolType(0)
+        // The pen is always absolute, never a trackpad drag, and it must not collide
+        // with an in-flight finger gesture.
+        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            cancelActiveFingerGestures(event.x, event.y)
+            return stylusHandler.handleTouchEvent(event)
+        }
+
+        // Palm rejection: after the pen was seen, palms and fingers are swallowed
+        // until the pen has been out of range for the grace period.
+        if (stylusHandler.isPalmSuppressed(event.eventTime) &&
+            (0 until event.pointerCount).any {
+                val pointerTool = event.getToolType(it)
+                pointerTool == MotionEvent.TOOL_TYPE_FINGER || pointerTool == ANDROID_TOOL_TYPE_PALM
+            }
+        ) {
+            cancelActiveFingerGestures(event.x, event.y)
+            return true
+        }
+
         // Swallow three-finger gestures before the detectors see them, so revealing
         // the controls never also fires a click or a scroll at the Mac. Any drag in
         // progress is released first, otherwise the button stays stuck down there.
         if (event.pointerCount >= 3) {
-            if (isLongPressDragging) {
-                val (nx, ny) = actionPoint(event.x, event.y)
-                if (nx >= 0) onInputEvent(InputEvent.leftMouseUp(nx, ny))
-                isLongPressDragging = false
-            }
-            isTwoFingerDragging = false
+            cancelActiveFingerGestures(event.x, event.y)
             if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
                 onThreeFingerTap?.invoke()
             }
@@ -288,6 +317,76 @@ class TouchHandler(
         }
 
         return true
+    }
+
+    private fun handleGenericMotion(event: MotionEvent): Boolean {
+        val toolType = event.getToolType(0)
+        val isStylusHover =
+            (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) &&
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_HOVER_ENTER,
+                    MotionEvent.ACTION_HOVER_MOVE,
+                    MotionEvent.ACTION_HOVER_EXIT -> true
+                    else -> false
+                }
+        if (!isStylusHover) return false
+
+        cancelActiveFingerGestures(event.x, event.y)
+        return stylusHandler.handleGenericMotionEvent(event)
+    }
+
+    /** Releases a long-press drag and stops two-finger scrolling before pen input resumes. */
+    private fun cancelActiveFingerGestures(x: Float, y: Float) {
+        if (isLongPressDragging) {
+            val (nx, ny) = actionPoint(x, y)
+            if (nx >= 0) onInputEvent(InputEvent.leftMouseUp(nx, ny))
+            isLongPressDragging = false
+        }
+        isTwoFingerDragging = false
+    }
+
+    /**
+     * Stylus positions are absolute: they ignore [cursorMode] entirely. A sample
+     * outside the video rect (or outside the view before a rect is known) returns
+     * null so the pen does not draw in the letterbox.
+     */
+    private fun normalizeStylusPoint(x: Float, y: Float): Pair<Double, Double>? {
+        if (!hasVideoRect) {
+            val width = view.width.toFloat()
+            val height = view.height.toFloat()
+            if (width <= 0f || height <= 0f) return null
+            if (x < 0f || y < 0f || x > width || y > height) return null
+            return Pair(
+                (x / width).toDouble().coerceIn(0.0, 1.0),
+                (y / height).toDouble().coerceIn(0.0, 1.0)
+            )
+        }
+
+        val relX = x - videoLeft
+        val relY = y - videoTop
+        if (relX < 0f || relX > videoWidth || relY < 0f || relY > videoHeight) return null
+
+        return Pair(
+            (relX / videoWidth).toDouble().coerceIn(0.0, 1.0),
+            (relY / videoHeight).toDouble().coerceIn(0.0, 1.0)
+        )
+    }
+
+    private fun clampStylusPoint(x: Float, y: Float): Pair<Double, Double> {
+        if (!hasVideoRect) {
+            val width = view.width.toFloat()
+            val height = view.height.toFloat()
+            if (width <= 0f || height <= 0f) return Pair(0.0, 0.0)
+            return Pair(
+                (x / width).toDouble().coerceIn(0.0, 1.0),
+                (y / height).toDouble().coerceIn(0.0, 1.0)
+            )
+        }
+
+        return Pair(
+            ((x - videoLeft) / videoWidth).toDouble().coerceIn(0.0, 1.0),
+            ((y - videoTop) / videoHeight).toDouble().coerceIn(0.0, 1.0)
+        )
     }
 
     private fun normalizePoint(x: Float, y: Float): Pair<Double, Double> {

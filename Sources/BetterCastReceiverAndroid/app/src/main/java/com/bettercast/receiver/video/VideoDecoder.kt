@@ -1,8 +1,10 @@
 package com.bettercast.receiver.video
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import kotlinx.coroutines.*
@@ -33,15 +35,19 @@ class VideoDecoder {
 
     private data class FrameData(val annexB: ByteArray, val ptsUs: Long)
 
-    private var codec: MediaCodec? = null
-    private var surface: Surface? = null
+    @Volatile private var codec: MediaCodec? = null
+    @Volatile private var surface: Surface? = null
     private var isConfigured = false
     @Volatile private var isStarted = false
+    @Volatile private var expectedFps = 120
+    @Volatile private var activeCodecFps: Int? = null
+    @Volatile private var awaitingKeyframe = true
 
     private var cachedSps: ByteArray? = null
     private var cachedPps: ByteArray? = null
     /// HEVC only — no H.264 equivalent.
     private var cachedVps: ByteArray? = null
+    private var hevcSpsInfo: HevcSpsParser.Info? = null
 
     /**
      * Which codec the sender is using, sniffed from the stream.
@@ -53,19 +59,24 @@ class VideoDecoder {
      */
     private var streamIsHevc: Boolean? = null
 
-    private var framesDecoded: Long = 0
+    private var framesFed: Long = 0
     private var framesRendered: Long = 0
     private var framesDropped: Long = 0
+    private var framesDwellCount: Long = 0
+    private var dwellTotalUs: Long = 0
+    private var dwellMaxUs: Long = 0
     private var lastStatsTime: Long = 0
 
     // Decoder dwell measurement: time from queueInputBuffer to dequeueOutputBuffer per PTS.
     // This is the number that tells us whether low-latency mode is actually working.
-    private val feedTimesNs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
-    private var dwellSumMs: Double = 0.0
-    private var dwellMaxMs: Double = 0.0
-    private var dwellCount: Long = 0
+    private val feedTimesNs = java.util.TreeMap<Long, Long>()
+    private val feedTimesLock = Any()
+    private var lastLoggedOutputFormat: String? = null
 
     var onKeyframeNeeded: (() -> Unit)? = null
+
+    private val _hdrActive = MutableStateFlow(false)
+    val hdrActive: StateFlow<Boolean> = _hdrActive.asStateFlow()
 
     /**
      * Decoded picture size, published once the codec reports its output format.
@@ -84,42 +95,63 @@ class VideoDecoder {
 
     @Volatile private var lastRenderNs: Long = 0
 
+    fun setExpectedFps(fps: Int) {
+        var requestKeyframe = false
+        synchronized(this) {
+            if (fps !in setOf(30, 60, 120)) return
+            expectedFps = fps
+            val configuredFps = activeCodecFps
+            if (configuredFps != null && configuredFps != fps && hasCachedParameters() && surface != null) {
+                Log.i(TAG, "Reconfiguring decoder from ${configuredFps}Hz to ${fps}Hz")
+                stop()
+                configureCachedCodec()
+                requestKeyframe = true
+            }
+            Log.i(TAG, "Expected stream FPS set to ${fps}Hz")
+        }
+        // Never invoke the callback while holding the lock: it reaches back into the
+        // network layer, which may itself call setSurface/setExpectedFps.
+        if (requestKeyframe) onKeyframeNeeded?.invoke()
+    }
+
     fun setSurface(surface: Surface?) {
-        val oldSurface = this.surface
-        this.surface = surface
-        if (surface == null) {
-            // The screen showing the stream is gone: the app was closed with the session
-            // kept alive, or sent to the background without PiP. Rendering on into the
-            // abandoned surface only burns power and invites codec errors, so stop the
-            // codec. The parameter sets stay cached, and frames are dropped until a new
-            // surface arrives, at which point the branch below rebuilds the codec and
-            // asks the sender for a keyframe.
-            if (isConfigured || isStarted) {
-                stop()
-                Log.d(TAG, "Surface released, decoder paused until a new one arrives")
+        var requestKeyframe = false
+        synchronized(this) {
+            val oldSurface = this.surface
+            this.surface = surface
+            if (surface == null) {
+                // The screen showing the stream is gone: the app was closed with the session
+                // kept alive, or sent to the background without PiP. Rendering on into the
+                // abandoned surface only burns power and invites codec errors, so stop the
+                // codec. The parameter sets stay cached, and frames are dropped until a new
+                // surface arrives, at which point the branch below rebuilds the codec and
+                // asks the sender for a keyframe.
+                if (isConfigured || isStarted) {
+                    stop()
+                    Log.d(TAG, "Surface released, decoder paused until a new one arrives")
+                }
+            } else if (hasCachedParameters() && !isConfigured) {
+                configureCachedCodec()
+                // IDR frame likely arrived before surface was ready — request new one
+                requestKeyframe = true
+            } else if (isConfigured && isStarted && codec != null && surface !== oldSurface) {
+                // Surface changed (e.g. orientation flip) — switch codec output surface
+                try {
+                    codec?.setOutputSurface(surface)
+                    // The new surface starts empty, and P-frames alone cannot paint it —
+                    // without this the picture stays black until the encoder happens to emit
+                    // an IDR. PiP transitions recreate the surface, so they land here too.
+                    requestKeyframe = true
+                    Log.d(TAG, "Switched codec output to new surface")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to switch surface, resetting codec", e)
+                    stop()
+                    configureCachedCodec()
+                    requestKeyframe = true
+                }
             }
-            return
         }
-        if (cachedSps != null && cachedPps != null && !isConfigured) {
-            configureCodec(cachedSps!!, cachedPps!!)
-            // IDR frame likely arrived before surface was ready — request new one
-            onKeyframeNeeded?.invoke()
-        } else if (surface != null && isConfigured && isStarted && codec != null && surface !== oldSurface) {
-            // Surface changed (e.g. orientation flip) — switch codec output surface
-            try {
-                codec?.setOutputSurface(surface)
-                // The new surface starts empty, and P-frames alone cannot paint it —
-                // without this the picture stays black until the encoder happens to emit
-                // an IDR. PiP transitions recreate the surface, so they land here too.
-                onKeyframeNeeded?.invoke()
-                Log.d(TAG, "Switched codec output to new surface")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to switch surface, resetting codec", e)
-                stop()
-                configureCodec(cachedSps!!, cachedPps!!)
-                onKeyframeNeeded?.invoke()
-            }
-        }
+        if (requestKeyframe) onKeyframeNeeded?.invoke()
     }
 
     private var receiveCount = 0L
@@ -174,6 +206,8 @@ class VideoDecoder {
                 cachedVps = null
                 cachedSps = null
                 cachedPps = null
+                hevcSpsInfo = null
+                _hdrActive.value = false
             }
             streamIsHevc = detected
         }
@@ -191,13 +225,18 @@ class VideoDecoder {
             if (hevc) {
                 when (val t = (nalu[0].toInt() shr 1) and 0x3F) {
                     32 -> { vps = nalu; cachedVps = nalu }
-                    33 -> { sps = nalu; cachedSps = nalu }
+                    33 -> {
+                        sps = nalu
+                        cachedSps = nalu
+                        hevcSpsInfo = HevcSpsParser.parse(nalu)
+                        _hdrActive.value = hevcSpsInfo?.isHdr == true
+                    }
                     34 -> { pps = nalu; cachedPps = nalu }
                     else -> if (t <= 31) frameNalus.add(nalu)   // VCL NAL units
                 }
             } else {
                 when (nalu[0].toInt() and 0x1F) {
-                    7 -> { sps = nalu; cachedSps = nalu }
+                    7 -> { sps = nalu; cachedSps = nalu; _hdrActive.value = false }
                     8 -> { pps = nalu; cachedPps = nalu }
                     5 -> frameNalus.add(nalu)
                     in 1..3 -> frameNalus.add(nalu)
@@ -207,11 +246,26 @@ class VideoDecoder {
 
         val haveParams = cachedSps != null && cachedPps != null && (!hevc || cachedVps != null)
         if (!isConfigured && haveParams && surface != null) {
-            configureCodec(cachedSps!!, cachedPps!!)
+            configureCachedCodec()
         }
 
         if (isStarted && frameNalus.isNotEmpty()) {
-            val prefix = listOfNotNull(vps, sps, pps)
+            val isKeyframe = if (hevc) {
+                frameNalus.any { ((it[0].toInt() and 0x7E) ushr 1) in 16..23 }
+            } else {
+                frameNalus.any { (it[0].toInt() and 0x1F) == 5 }
+            }
+            if (awaitingKeyframe && !isKeyframe) {
+                framesDropped++
+                return
+            }
+            if (isKeyframe) awaitingKeyframe = false
+
+            val prefix = if (isKeyframe) {
+                listOfNotNull(vps ?: cachedVps, sps ?: cachedSps, pps ?: cachedPps)
+            } else {
+                listOfNotNull(vps, sps, pps)
+            }
             frameQueue.put(FrameData(toAnnexB(prefix, frameNalus), ptsUs))
         }
     }
@@ -248,14 +302,23 @@ class VideoDecoder {
         return result
     }
 
+    private fun hasCachedParameters(): Boolean =
+        cachedSps != null && cachedPps != null && (streamIsHevc != true || cachedVps != null)
+
+    private fun configureCachedCodec() {
+        if (!hasCachedParameters() || surface == null) return
+        configureCodec(cachedSps!!, cachedPps!!)
+    }
+
+    @Synchronized
     private fun configureCodec(sps: ByteArray, pps: ByteArray) {
+        val outputSurface = surface ?: return
         // Release any previous instance first. Reconfiguring without this leaks one
         // MediaCodec per attempt, and the codec pool is small — a handful of
         // reconnects or surface changes exhausts it and start() then fails with
         // NO_MEMORY, leaving the decoder permanently unable to come up.
         stop()
 
-        var decoder: MediaCodec? = null
         try {
             // Size the format from the stream's own SPS. A fixed 1920x1080 here is what
             // made anything larger fail to come up at all — the Windows sender captures
@@ -263,12 +326,13 @@ class VideoDecoder {
             // routine, while the Mac sender happened to stay at or below 1080p.
             val hevc = streamIsHevc == true
             val mime = if (hevc) MIME_HEVC else MIME_AVC
-            // SpsParser reads H.264 only. HEVC's SPS is a different structure, so fall
-            // back to the last known picture size (or 1080p) and let the codec correct
-            // itself from csd-0 — MediaCodec reports the real size in its output format,
-            // which publishVideoSize already picks up.
+            // SpsParser reads H.264 only. HEVC's SPS is a different structure, so use the
+            // dimensions HevcSpsParser recovered, then the last known picture size (or
+            // 1080p) and let the codec correct itself from csd-0 — MediaCodec reports the
+            // real size in its output format, which publishVideoSize already picks up.
             val dims = if (hevc) {
-                _videoSize.value?.let { SpsParser.Dimensions(it.first, it.second) }
+                hevcSpsInfo?.let { SpsParser.Dimensions(it.width, it.height) }
+                    ?: _videoSize.value?.let { SpsParser.Dimensions(it.first, it.second) }
             } else {
                 SpsParser.parse(sps)
             }
@@ -288,43 +352,63 @@ class VideoDecoder {
             // Once the plain setup is the one that works, later rebuilds go straight to it.
             val attempts = if (preferPlainDecoder) listOf(true) else listOf(false, true)
             for (plain in attempts) {
-                try {
-                    val format = buildFormat(mime, codedWidth, codedHeight, hevc, sps, pps, plain)
-                    decoder = createDecoder(mime, plain)
-                    decoder!!.configure(format, surface, null, 0)
-                    decoder!!.start()
-
-                    codec = decoder
+                var started: MediaCodec? = null
+                var selectedName: String? = null
+                for (candidate in chooseDecoders(mime)) {
+                    Log.i(
+                        TAG,
+                        "Trying decoder ${candidate.info.name} hardware=${candidate.hardware} " +
+                            "lowLatency=${candidate.lowLatencyFeature}${if (plain) " (plain setup)" else ""}"
+                    )
+                    val candidateDecoder = startDecoder(
+                        mime, hevc, sps, pps, codedWidth, codedHeight, outputSurface, plain, candidate
+                    )
+                    if (candidateDecoder != null) {
+                        started = candidateDecoder
+                        selectedName = candidate.info.name
+                        break
+                    }
+                }
+                if (started == null) {
+                    Log.i(TAG, "No ranked decoder available for $mime; using default${if (plain) " (plain setup)" else ""}")
+                    started = startDecoder(
+                        mime, hevc, sps, pps, codedWidth, codedHeight, outputSurface, plain, null
+                    )
+                }
+                if (started != null) {
+                    codec = started
                     isConfigured = true
                     isStarted = true
+                    activeCodecFps = expectedFps
+                    _hdrActive.value = hevcSpsInfo?.isHdr == true
                     lastRenderNs = 0
+                    lastLoggedOutputFormat = null
                     if (plain && !preferPlainDecoder) {
                         Log.w(TAG, "Tuned decoder setup refused; running with the plain one")
                         preferPlainDecoder = true
                     }
-
-                    Log.d(TAG, "Codec configured and started${if (plain) " (plain setup)" else ""}")
+                    Log.d(
+                        TAG,
+                        "Codec configured and started${if (plain) " (plain setup)" else ""}: " +
+                            "${selectedName ?: "default"} at ${expectedFps}Hz"
+                    )
                     startDecoderLoop()
                     startDrainLoop()
                     return
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to configure codec${if (plain) " (plain setup)" else " (tuned setup)"}", e)
-                    // The instance exists even when configure/start throws. Without releasing
-                    // it here, every failure permanently consumes a codec slot — which is how
-                    // a single bad attempt snowballs into NO_MEMORY on all later ones.
-                    try { decoder?.release() } catch (_: Exception) {}
-                    decoder = null
                 }
             }
             codec = null
             isConfigured = false
             isStarted = false
+            activeCodecFps = null
         } catch (e: Exception) {
             Log.e(TAG, "Failed to prepare codec", e)
-            try { decoder?.release() } catch (_: Exception) {}
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
             codec = null
             isConfigured = false
             isStarted = false
+            activeCodecFps = null
         }
     }
 
@@ -334,9 +418,58 @@ class VideoDecoder {
      */
     @Volatile private var preferPlainDecoder = false
 
+    /**
+     * Create, configure and start one decoder attempt.
+     *
+     * The instance is released here when any step throws, so a failed candidate never
+     * consumes a codec slot.
+     */
+    private fun startDecoder(
+        mime: String, hevc: Boolean, sps: ByteArray, pps: ByteArray,
+        codedWidth: Int, codedHeight: Int, outputSurface: Surface,
+        plain: Boolean, selected: SelectedCodec?
+    ): MediaCodec? {
+        var created: MediaCodec? = null
+        return try {
+            val format = buildFormat(mime, codedWidth, codedHeight, hevc, sps, pps, plain, selected)
+            val decoder = if (selected != null) {
+                MediaCodec.createByCodecName(selected.info.name)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
+            created = decoder
+            decoder.configure(format, outputSurface, null, 0)
+            decoder.start()
+            if (!plain && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    decoder.setParameters(android.os.Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, 1)
+                    })
+                } catch (e: Exception) {
+                    Log.w(TAG, "Codec rejected runtime low-latency parameter", e)
+                }
+            }
+            decoder
+        } catch (e: Exception) {
+            Log.e(
+                TAG,
+                "Failed to configure codec${if (plain) " (plain setup)" else " (tuned setup)"}" +
+                    (selected?.let { " ${it.info.name}" } ?: ""),
+                e
+            )
+            // The instance exists even when configure/start throws. Without releasing
+            // it here, every failure permanently consumes a codec slot — which is how
+            // a single bad attempt snowballs into NO_MEMORY on all later ones.
+            try { created?.stop() } catch (_: Exception) {}
+            try { created?.release() } catch (_: Exception) {}
+            null
+        }
+    }
+
     private fun buildFormat(
         mime: String, codedWidth: Int, codedHeight: Int,
-        hevc: Boolean, sps: ByteArray, pps: ByteArray, plain: Boolean
+        hevc: Boolean, sps: ByteArray, pps: ByteArray, plain: Boolean,
+        selected: SelectedCodec?
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(mime, codedWidth, codedHeight)
 
@@ -345,13 +478,14 @@ class VideoDecoder {
             // HEVC wants one csd-0 holding VPS, SPS and PPS back to back — not the
             // csd-0/csd-1 split H.264 uses. Getting this wrong is a silent failure:
             // configure() succeeds and no picture ever appears.
-            val vps = cachedVps ?: ByteArray(0)
+            val vps = cachedVps ?: throw IllegalStateException("HEVC VPS missing")
             val csd = ByteBuffer.allocate(12 + vps.size + sps.size + pps.size)
             if (vps.isNotEmpty()) { csd.put(startCode); csd.put(vps) }
             csd.put(startCode); csd.put(sps)
             csd.put(startCode); csd.put(pps)
             csd.flip()
             format.setByteBuffer("csd-0", csd)
+            configureHevcFormat(format)
         } else {
             val csd0 = ByteBuffer.allocate(4 + sps.size)
             csd0.put(startCode); csd0.put(sps); csd0.flip()
@@ -374,7 +508,9 @@ class VideoDecoder {
         )
         if (plain) return format
 
-        format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
         format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         format.setInteger("vendor.low-latency.enable", 1)
         // Qualcomm's actual vendor key (the generic one above is a no-op on QTI parts).
@@ -385,30 +521,88 @@ class VideoDecoder {
         // decoder reserves ~4 frames of DPB "just in case" — measured as ~130ms dwell.
         // Decode order == display order for this stream. Same key Moonlight uses.
         format.setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
-        // Hint the codec to run unthrottled instead of pacing to the nominal frame rate.
-        // Cloud-gaming/RTC apps use this to shave decoder dwell time on Qualcomm parts.
-        format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+        // Hint the codec to run at the stream's rate instead of pacing to a nominal
+        // frame rate. Cloud-gaming/RTC apps use this to shave decoder dwell time.
+        format.setFloat(MediaFormat.KEY_OPERATING_RATE, expectedFps.toFloat())
+        format.setFloat(MediaFormat.KEY_FRAME_RATE, expectedFps.toFloat())
+        if (selected?.lowLatencyFeature == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency, true)
+        }
         return format
     }
 
-    private fun createDecoder(mime: String, plain: Boolean): MediaCodec {
-        if (!plain) {
-            // Prefer a dedicated low-latency hardware decoder when the vendor ships one
-            // (e.g. c2.qti.avc.decoder.low_latency on Qualcomm). createDecoderByType picks
-            // the regular variant, which buffers 2-4 frames internally.
-            val lowLatencyName = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull {
-                !it.isEncoder &&
-                it.name.endsWith(".low_latency") && !it.name.contains(".secure") &&
-                it.supportedTypes.any { t -> t.equals(mime, ignoreCase = true) }
-            }?.name
-            if (lowLatencyName != null) {
-                Log.i(TAG, "Using low-latency decoder: $lowLatencyName")
-                return MediaCodec.createByCodecName(lowLatencyName)
-            }
-            Log.i(TAG, "No low-latency decoder variant; using default for $mime")
+    private fun configureHevcFormat(format: MediaFormat) {
+        val info = hevcSpsInfo ?: return
+        if (info.isMain10) {
+            format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+            format.setInteger("bit-depth", info.bitDepthLuma)
         }
-        return MediaCodec.createDecoderByType(mime)
+        info.colorPrimaries?.let { primaries ->
+            when {
+                primaries == 9 || primaries == 10 ->
+                    format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                primaries == 1 ->
+                    format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            }
+        }
+        info.transferCharacteristics?.let { transfer ->
+            when (transfer) {
+                16 -> format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                18 -> format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                1, 6, 13 -> format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+        }
+        info.fullRange?.let { fullRange ->
+            format.setInteger(
+                MediaFormat.KEY_COLOR_RANGE,
+                if (fullRange) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED
+            )
+        }
     }
+
+    private data class SelectedCodec(
+        val info: MediaCodecInfo,
+        val hardware: Boolean,
+        val lowLatencyFeature: Boolean
+    )
+
+    private fun chooseDecoders(mime: String): List<SelectedCodec> {
+        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { !it.isEncoder && it.supportedTypes.any { type -> type.equals(mime, ignoreCase = true) } }
+            .filterNot { it.name.contains(".secure", ignoreCase = true) }
+            .mapNotNull { info ->
+                val capabilities = try {
+                    info.getCapabilitiesForType(mime)
+                } catch (_: Exception) {
+                    return@mapNotNull null
+                }
+                val candidate = DecoderCandidate(
+                    name = info.name,
+                    hardwareAccelerated = isHardware(info),
+                    softwareOnly = isSoftware(info),
+                    vendor = isVendor(info),
+                    lowLatencyFeature = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                )
+                candidate to info
+            }
+        return rankDecoderCandidates(candidates.map { it.first }).mapNotNull { winner ->
+            candidates.firstOrNull { it.first.name == winner.name }?.let { (_, info) ->
+                SelectedCodec(info, winner.hardwareAccelerated, winner.lowLatencyFeature)
+            }
+        }
+    }
+
+    private fun isHardware(info: MediaCodecInfo): Boolean =
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isHardwareAccelerated) ||
+            (!info.name.startsWith("c2.android.") && !info.name.startsWith("omx.google."))
+
+    private fun isSoftware(info: MediaCodecInfo): Boolean =
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isSoftwareOnly) ||
+            info.name.startsWith("c2.android.") || info.name.startsWith("omx.google.")
+
+    private fun isVendor(info: MediaCodecInfo): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || info.isVendor
 
     private fun startDecoderLoop() {
         decoderJob?.cancel()
@@ -417,9 +611,14 @@ class VideoDecoder {
         // Input thread: takes frames in order from queue and feeds to MediaCodec.
         // Blocking take() means no polling, no dropped frames — matches scrcpy's approach.
         decoderJob = scope.launch(Dispatchers.IO) {
-            while (isActive && isStarted) {
+            while (isActive && isStarted && codec === decoder) {
                 val frame = frameQueue.poll(10, TimeUnit.MILLISECONDS) ?: continue
-                feedDataToDecoder(decoder, frame.annexB, frame.ptsUs)
+                try {
+                    feedDataToDecoder(decoder, frame.annexB, frame.ptsUs)
+                } catch (e: Exception) {
+                    if (!isActive || !isStarted || codec !== decoder) break
+                    Log.e(TAG, "Decoder loop error", e)
+                }
             }
         }
     }
@@ -427,52 +626,105 @@ class VideoDecoder {
     private fun startDrainLoop() {
         drainJob?.cancel()
         lastStatsTime = System.currentTimeMillis()
-        framesDecoded = 0
+        framesFed = 0
         framesRendered = 0
         framesDropped = 0
+        framesDwellCount = 0
+        dwellTotalUs = 0
+        dwellMaxUs = 0
+        synchronized(feedTimesLock) { feedTimesNs.clear() }
 
         val decoder = codec ?: return
 
         // Output thread: renders decoded frames immediately
         drainJob = scope.launch {
             val bufferInfo = MediaCodec.BufferInfo()
-            while (isActive && isStarted) {
+            while (isActive && isStarted && codec === decoder) {
                 try {
                     val outputIndex = decoder.dequeueOutputBuffer(bufferInfo, 8_000)
                     when {
                         outputIndex >= 0 -> {
-                            feedTimesNs.remove(bufferInfo.presentationTimeUs)?.let { fedAt ->
-                                val ms = (System.nanoTime() - fedAt) / 1e6
-                                dwellSumMs += ms
-                                if (ms > dwellMaxMs) dwellMaxMs = ms
-                                dwellCount++
+                            val feedNs = synchronized(feedTimesLock) {
+                                feedTimesNs.remove(bufferInfo.presentationTimeUs)
+                            }
+                            if (feedNs != null) {
+                                val dwellUs = (System.nanoTime() - feedNs) / 1000
+                                framesDwellCount++
+                                dwellTotalUs += dwellUs
+                                dwellMaxUs = maxOf(dwellMaxUs, dwellUs)
                             }
                             decoder.releaseOutputBuffer(outputIndex, true)
                             framesRendered++
                             lastRenderNs = System.nanoTime()
                         }
                         outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            Log.d(TAG, "Output format changed: ${decoder.outputFormat}")
-                            publishVideoSize(decoder.outputFormat)
+                            val outputFormat = decoder.outputFormat
+                            inspectOutputFormat(outputFormat)
+                            publishVideoSize(outputFormat)
                         }
                     }
 
                     val now = System.currentTimeMillis()
-                    if (now - lastStatsTime >= 5000) {
-                        val dwellAvg = if (dwellCount > 0) dwellSumMs / dwellCount else 0.0
-                        Log.d(TAG, "Stats: fed=$framesDecoded rendered=$framesRendered dropped=$framesDropped queued=${frameQueue.size} " +
-                                "dwellAvg=${"%.1f".format(dwellAvg)}ms dwellMax=${"%.1f".format(dwellMaxMs)}ms (n=$dwellCount)")
-                        dwellSumMs = 0.0; dwellMaxMs = 0.0; dwellCount = 0
+                    if (now - lastStatsTime >= 1000) {
+                        val dwellAvgUs = if (framesDwellCount > 0) dwellTotalUs / framesDwellCount else 0
+                        Log.d("BCStats", "Stats: fed=$framesFed rendered=$framesRendered dropped=$framesDropped queued=${frameQueue.size} dwellAvgUs=$dwellAvgUs dwellMaxUs=$dwellMaxUs")
+                        framesDwellCount = 0
+                        dwellTotalUs = 0
+                        dwellMaxUs = 0
                         lastStatsTime = now
                     }
                 } catch (e: MediaCodec.CodecException) {
+                    if (!isActive || !isStarted || codec !== decoder) break
                     Log.e(TAG, "Codec error in drain loop", e)
                     if (!e.isRecoverable) { resetCodec(); break }
                 } catch (e: Exception) {
-                    if (isActive) Log.e(TAG, "Drain loop error", e)
+                    if (!isActive || !isStarted || codec !== decoder) break
+                    Log.e(TAG, "Drain loop error", e)
                 }
             }
         }
+    }
+
+    /**
+     * Read HDR signalling out of the codec's output format.
+     *
+     * The output format is the decoder's own verdict on what it is producing, so it can
+     * override the SPS-based guess (the SPS may have no VUI at all). An explicit SDR
+     * transfer wins over a stale HEVC SPS flag after a codec switch.
+     */
+    private fun inspectOutputFormat(format: MediaFormat) {
+        val outputFormat = format.toString()
+        if (outputFormat == lastLoggedOutputFormat) return
+        val colorStandard = formatInt(format, MediaFormat.KEY_COLOR_STANDARD)
+        val colorTransfer = formatInt(format, MediaFormat.KEY_COLOR_TRANSFER)
+        val colorRange = formatInt(format, MediaFormat.KEY_COLOR_RANGE)
+        val hasStaticHdr = try {
+            format.containsKey(MediaFormat.KEY_HDR_STATIC_INFO) &&
+                (format.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.remaining() ?: 0) > 0
+        } catch (_: Exception) {
+            false
+        }
+        val hasHdrTransfer = colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+            colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
+        val hasExplicitSdrTransfer = colorTransfer != null && colorTransfer != 0 && !hasHdrTransfer
+        _hdrActive.value = if (hasExplicitSdrTransfer) {
+            false
+        } else {
+            hasStaticHdr || hasHdrTransfer || hevcSpsInfo?.isHdr == true
+        }
+        Log.d(
+            TAG,
+            "Output format changed: color-standard=${colorStandard ?: "unset"} " +
+                "transfer=${colorTransfer ?: "unset"} range=${colorRange ?: "unset"} " +
+                "main10=${hevcSpsInfo?.isMain10 == true} hdr=${_hdrActive.value}"
+        )
+        lastLoggedOutputFormat = outputFormat
+    }
+
+    private fun formatInt(format: MediaFormat, key: String): Int? = try {
+        if (format.containsKey(key)) format.getInteger(key) else null
+    } catch (_: Exception) {
+        null
     }
 
     /**
@@ -507,27 +759,48 @@ class VideoDecoder {
     }
 
     private fun feedDataToDecoder(decoder: MediaCodec, data: ByteArray, ptsUs: Long) {
-        val inputIndex = decoder.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+        var inputIndex: Int
+        do {
+            if (!isStarted || codec !== decoder) return
+            inputIndex = decoder.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+        } while (inputIndex < 0 && isStarted && codec === decoder)
+        if (!isStarted || codec !== decoder) return
         if (inputIndex >= 0) {
-            val inputBuffer = decoder.getInputBuffer(inputIndex) ?: return
+            val inputBuffer = decoder.getInputBuffer(inputIndex) ?: run {
+                framesDropped++
+                awaitingKeyframe = true
+                requestKeyframeIfNeeded()
+                return
+            }
             inputBuffer.clear()
 
             if (data.size > inputBuffer.capacity()) {
                 Log.w(TAG, "Frame too large: ${data.size} > ${inputBuffer.capacity()}")
-                decoder.queueInputBuffer(inputIndex, 0, 0, 0, 0)
                 framesDropped++
+                awaitingKeyframe = true
+                try {
+                    decoder.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
+                } catch (e: Exception) {
+                    requestKeyframeIfNeeded()
+                    throw e
+                }
+                requestKeyframeIfNeeded()
                 return
             }
 
             inputBuffer.put(data)
-            if (feedTimesNs.size > 256) feedTimesNs.clear() // bound the map if outputs stall
-            feedTimesNs[ptsUs] = System.nanoTime()
-            decoder.queueInputBuffer(inputIndex, 0, data.size, ptsUs, 0)
-            framesDecoded++
-        } else {
-            framesDropped++
-            if (framesDropped % 30 == 0L) {
-                Log.w(TAG, "No input buffer available (dropped frame, size=${data.size})")
+            try {
+                decoder.queueInputBuffer(inputIndex, 0, data.size, ptsUs, 0)
+            } catch (e: Exception) {
+                framesDropped++
+                awaitingKeyframe = true
+                requestKeyframeIfNeeded()
+                throw e
+            }
+            framesFed++
+            synchronized(feedTimesLock) {
+                feedTimesNs[ptsUs] = System.nanoTime()
+                while (feedTimesNs.size > 2048) feedTimesNs.pollFirstEntry()
             }
         }
     }
@@ -543,32 +816,46 @@ class VideoDecoder {
     }
 
     private fun resetCodec() {
+        synchronized(this) {
+            resetCodecLocked()
+        }
+        onKeyframeNeeded?.invoke()
+    }
+
+    private fun resetCodecLocked() {
         Log.d(TAG, "Resetting codec")
         stop()
         isConfigured = false
         cachedSps = null
         cachedPps = null
         cachedVps = null
+        hevcSpsInfo = null
         streamIsHevc = null
-        onKeyframeNeeded?.invoke()
+        _hdrActive.value = false
     }
 
+    @Synchronized
     fun stop() {
         isStarted = false
         isConfigured = false
+        activeCodecFps = null
+        awaitingKeyframe = true
+        _hdrActive.value = false
+        val decoder = codec
+        codec = null
         decoderJob?.cancel()
         decoderJob = null
         drainJob?.cancel()
         drainJob = null
         frameQueue.clear()
+        synchronized(feedTimesLock) { feedTimesNs.clear() }
 
         try {
-            codec?.stop()
-            codec?.release()
+            decoder?.stop()
+            decoder?.release()
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping codec", e)
         }
-        codec = null
         lastRenderNs = 0
     }
 

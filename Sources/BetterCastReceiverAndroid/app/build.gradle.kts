@@ -28,6 +28,14 @@ android {
     val hasSigning = storePath != null && file(storePath).exists()
 
     signingConfigs {
+        // Deterministic debug signing so the CM build can be installed alongside
+        // the upstream one and upgraded without uninstalling.
+        getByName("debug") {
+            storeFile = rootProject.file("signing/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (hasSigning) {
             create("release") {
                 storeFile = file(storePath!!)
@@ -39,6 +47,11 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+            applicationIdSuffix = ".cm"
+            versionNameSuffix = "-cm"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -100,4 +113,6 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+
+    testImplementation("junit:junit:4.13.2")
 }
